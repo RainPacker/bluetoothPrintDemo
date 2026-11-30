@@ -572,7 +572,9 @@ class DecodeEngine {
         // （真机"特写无法识别"回归实证）。cpp 层 40~75ms 本就不是瓶颈，
         // ROI 收益集中在慢层级联
         long t0 = android.os.SystemClock.elapsedRealtime();
-        Result result = cppDecodeInRoi(grayToBitmap(gray, width, height), cppReader, roi, "c1");
+        // 全帧 Bitmap 复用（c1/g1/cppF 三层共用一张，省 2 次 1.9MP 转换）
+        android.graphics.Bitmap fullBmp = grayToBitmap(gray, width, height);
+        Result result = cppDecodeInRoi(fullBmp, cppReader, roi, "c1");
         long t1 = android.os.SystemClock.elapsedRealtime();
         Log.d(TAG, "cpp1 " + (t1 - t0) + "ms hit=" + (result != null));
         ScanFileLog.log("cpp1 " + (t1 - t0) + "ms hit=" + (result != null));
@@ -599,7 +601,7 @@ class DecodeEngine {
         // ===== 第 2 层：全局直方图二值化兜底（圆点 DM 专项，全分辨率）=====
         // DotPeen 圆点码的模块是孤立圆点，局部均值二值化（LOCAL_AVERAGE）在点间隙处
         // 易产生误判；GLOBAL_HISTOGRAM 按全图灰度分布取阈值，对圆点边缘响应不同
-        result = cppDecodeInRoi(grayToBitmap(gray, width, height), cppReaderGlobal, roi, "g1");
+        result = cppDecodeInRoi(fullBmp, cppReaderGlobal, roi, "g1");
         if (result != null) {
             if (result.getBarcodeFormat() != com.google.zxing.BarcodeFormat.DATA_MATRIX) {
                 return result;
@@ -607,6 +609,33 @@ class DecodeEngine {
             Result confirmed = confirmCameraResult(result, "g1");
             if (confirmed != null) {
                 return confirmed;
+            }
+        }
+
+        // ===== 第 2.5 层：全帧全格式探针（cppF，DPM 模式 QR/一维码快速通道）=====
+        // 根因：DPM 模式 cpp1/g1 限 DM-only（喷砂纹理稳定误读 QR 的历史决策），
+        // 普通 QR/一维码在快层"不可见"；唯一 QR 可见的 cppSm 层有 ≤1.3MP 门槛
+        // （DPM 帧 1600x1200=1.9MP 无取景框裁剪时整层跳过）且只看裁剪图——
+        // QR 实际只能靠 1~3s/帧 的 Java 慢级联偶发命中（真机 ROL-W10 实测
+        // 小 QR 出码 5~32s），这就是"普通二维码也不能快速识别"的直接根因。
+        // 本层全帧跑全格式 reader（cppReaderQr，与 cppSm 同款），QR 每帧都有
+        // 快速通道；结果走相同的跨帧 2 次确认（confirmCameraResult）——喷砂
+        // 伪 QR 需连续两帧读出同一文本才输出，误读防线与 cppSm 一致。
+        // 位置过滤沿用 cppDecodeInRoi（码须在取景框内，与 cpp1/g1 同标准）。
+        // 成本：全帧全格式一趟 ~80~200ms（miss 帧摊薄，尾层软时限自动压缩）；
+        // QR 命中帧直接短路后续秒级级联，净收益为正
+        {
+            long tF = android.os.SystemClock.elapsedRealtime();
+            Result qrHit = cppDecodeInRoi(fullBmp, cppReaderQr, roi, "cppF");
+            String fLog = "cppF " + (android.os.SystemClock.elapsedRealtime() - tF)
+                    + "ms hit=" + (qrHit != null);
+            Log.d(TAG, fLog);
+            ScanFileLog.log(fLog);
+            if (qrHit != null) {
+                Result confirmed = confirmCameraResult(qrHit, "cppF");
+                if (confirmed != null) {
+                    return confirmed;
+                }
             }
         }
 
