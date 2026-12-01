@@ -147,15 +147,14 @@ public class ScanPlugin {
         });
 
         Intent intent = new Intent(activity, ScanCameraActivity.class);
-        // F-19 补充：扫码页打开前锁定宿主当前实际方向。
-        // 宿主 SENSOR_LANDSCAPE 允许传感器 180° 翻转——若扫码期间传感器变化，
-        // 取消返回时宿主会突然旋转。LOCKED 锁定主页此刻方向（扫码页继承同一方向），
-        // 返回全程无旋转。锁定发生在 UI 线程（本方法由 runOnUiThread 调用），方向已稳定无竞态。
-        if (activity.getRequestedOrientation() != ActivityInfo.SCREEN_ORIENTATION_LOCKED) {
-            activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LOCKED);
-        }
+        // F-19 修订：不再把宿主切到 LOCKED（原方案"点返回"恰逢 LOCKED→常量 策略
+        // 切换点，WM 重算旋转，模拟器虚拟传感器与冻结值不一致时播放旋转动画）。
+        // 产品决策：应用打开后方向完全固定（手机竖屏/平板横屏，宿主在目标族即
+        // LOCKED 冻结，见 MainActivity.applyStableOrientation）。扫码页始终原样
+        // 继承宿主方向请求：全程同一冻结旋转，进出扫码零方向切换。H5 的
+        // orientation 参数不再改变扫码页方向（保留仅兼容旧 H5 传参不报错）
         intent.putExtra(ScanCameraActivity.EXTRA_ORIENTATION,
-                resolveOrientation(config.getOrientation()));
+                inheritFixedOrientation(activity.getRequestedOrientation()));
         intent.putExtra(ScanCameraActivity.EXTRA_DPM, config.isDpm());
         intent.putExtra(ScanCameraActivity.EXTRA_CONTINUOUS, config.isContinuous());
         intent.putExtra(ScanCameraActivity.EXTRA_TIMEOUT, config.getTimeoutSeconds());
@@ -168,22 +167,26 @@ public class ScanPlugin {
     }
 
     /**
-     * 解析方向参数：
-     * - landscape/portrait：显式指定（SENSOR 变体，允许族内 180° 翻转）
-     * - auto：锁定扫码页打开瞬间的实际方向（SCREEN_ORIENTATION_LOCKED）。
-     *   不可继承宿主的 SENSOR_LANDSCAPE/SENSOR_PORTRAIT——它们会响应传感器翻转，
-     *   模拟器/真机上虚拟传感器延迟初始化或抖动时，扫码页会在几秒后突然 180° 旋转。
-     *   LOCKED 锁定当前 display rotation，之后忽略一切传感器变化，扫码期间方向纹丝不动。
+     * 方向策略（产品决策：应用打开后方向完全固定，手机竖屏/平板横屏，不可变动）：
+     * 扫码页始终原样继承宿主的方向请求——宿主常态为 LOCKED（在目标族即冻结，
+     * 见 MainActivity.applyStableOrientation），扫码页冻结同一精确旋转，进出扫码
+     * 零方向切换；宿主为家族常量（拉回过渡态）时同族一致。
+     * H5 的 orientation 参数不再改变扫码页方向（曾用 SENSOR_* 变体导致大屏模拟器
+     * 扫码页旋转 + 系统"rotate for better view"提示），参数保留仅为旧 H5 兼容。
+     * 宿主方向为传感器变体/未指定等异常时退回 LOCKED 兜底（冻结当前旋转）。
      */
-    private int resolveOrientation(String orientation) {
-        if ("landscape".equalsIgnoreCase(orientation)) {
-            return ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+    private static int inheritFixedOrientation(int hostOrientation) {
+        switch (hostOrientation) {
+            case ActivityInfo.SCREEN_ORIENTATION_LOCKED:
+            case ActivityInfo.SCREEN_ORIENTATION_NOSENSOR:
+            case ActivityInfo.SCREEN_ORIENTATION_PORTRAIT:
+            case ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE:
+            case ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT:
+            case ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE:
+                return hostOrientation;
+            default:
+                return ActivityInfo.SCREEN_ORIENTATION_LOCKED;
         }
-        if ("portrait".equalsIgnoreCase(orientation)) {
-            return ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT;
-        }
-        // auto：锁定进入扫码页时的实际方向（已继承宿主方向，无启动跳变）
-        return ActivityInfo.SCREEN_ORIENTATION_LOCKED;
     }
 
     /**

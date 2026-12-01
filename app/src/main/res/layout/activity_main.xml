@@ -3,10 +3,16 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent">
 
+    <!-- 方案A：fitsSystemWindows 让 H5 页面内容自动避开状态栏/导航栏（inset padding，
+         页面视口=两栏之间，绝无内容被时间/电量图标压住）。窗口延伸到两栏后（透明栏），
+         栏后区域显示本 View 的背景色——品牌深蓝 #004098（取自应用原有导航栏品牌色），
+         呈现为"蓝色页头带"而非黑条。若需调整带色改此值即可 -->
     <WebView
         android:id="@+id/web_view"
         android:layout_width="match_parent"
-        android:layout_height="match_parent" />
+        android:layout_height="match_parent"
+        android:fitsSystemWindows="true"
+        android:background="#004098" />
 
     <!-- 主屏加载动画遮罩：白底 + 居中抖音风"两颗小球"弹跳动画，
          WebView 加载完成（progress=100）由 MainActivity 整体隐藏。

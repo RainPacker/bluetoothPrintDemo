@@ -55,15 +55,23 @@ public class SplashActivity extends AppCompatActivity {
         int height = displayMetrics.heightPixels;
         TelephonyManager telephonyManager = (TelephonyManager) this.getSystemService(Context.TELEPHONY_SERVICE);
       //  setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
-        // 智能方向判定：与 MainActivity 保持一致——平板（sw>=600dp 或 XLARGE）横屏，
-        // 手机竖屏。用非传感器常量（同 MainActivity：PDA 定制 ROM 传感器非标会触发旋转）
+        // 智能方向判定：与 MainActivity 保持一致——平板（sw>=600dp 或 XLARGE）目标
+        // 横屏，手机目标竖屏。已在目标族时 LOCKED 冻结当前精确旋转（家族常量在部分
+        // 平台/大屏模拟器仍按传感器族内二选一，启动→主页跳转瞬间可能 180° 翻转）；
+        // 不在族则家族常量拉回。应用打开后方向即固定，全程不可变动
         android.content.res.Configuration appConfig = getResources().getConfiguration();
         boolean isTablet = appConfig.smallestScreenWidthDp >= 600
                 || (appConfig.screenLayout & android.content.res.Configuration.SCREENLAYOUT_SIZE_MASK)
                         >= android.content.res.Configuration.SCREENLAYOUT_SIZE_XLARGE;
-        setRequestedOrientation(isTablet
-                ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        boolean curLandscape = appConfig.orientation
+                == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+        if (curLandscape == isTablet) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LOCKED);
+        } else {
+            setRequestedOrientation(isTablet
+                    ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        }
 //        if (telephonyManager.getPhoneType() == TelephonyManager.PHONE_TYPE_NONE) {
 //            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
 //        } else {
@@ -76,19 +84,23 @@ public class SplashActivity extends AppCompatActivity {
 
         super.onCreate(savedInstanceState);
         this.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        // 沉浸式透明系统栏（与 MainActivity 同款改造）：替代遗留 FLAG_FULLSCREEN
-        // 旧标志（会整体隐藏状态栏，切主屏时状态栏突现产生跳变）与提前设置的
-        // 白色导航栏。两栏透明 + 广告内容延伸至状态栏后（时间/电量浮于广告上），
-        // 底部不进导航栏区（切换主屏无布局跳变）
+        // 沉浸式透明系统栏（与 MainActivity 同开关同款）：true=两栏透明+广告延伸至
+        // 状态栏后（时间/电量浮于广告上，与主屏视觉连续无跳变）；false=恢复传统
+        // FLAG_FULLSCREEN（广告屏期间整体隐藏状态栏）
         Window window = getWindow();
-        window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-        window.setStatusBarColor(Color.TRANSPARENT);
-        window.setNavigationBarColor(Color.TRANSPARENT);
-        window.getDecorView().setSystemUiVisibility(
-                android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                        | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                        | android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        if (MainActivity.IMMERSIVE_BARS) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            window.setStatusBarColor(Color.TRANSPARENT);
+            window.setNavigationBarColor(Color.TRANSPARENT);
+            window.getDecorView().setSystemUiVisibility(
+                    android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        } else {
+            window.setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN,
+                    WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        }
         Objects.requireNonNull(getSupportActionBar()).hide();
         setContentView(R.layout.act_spread_layout);
         // 加载动画由 PaintLogoView 自管理（附着即刷、脱离即停）。

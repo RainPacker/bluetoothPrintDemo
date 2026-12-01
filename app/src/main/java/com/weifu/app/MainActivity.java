@@ -121,6 +121,9 @@ public class MainActivity extends AppCompatActivity /**implements Scanner.DataLi
      */
     /** 测试页开关：false=生产模式（加载原 H5 地址 + 版本升级检查）；true=本地 test.html 验证扫码插件 */
     private static final boolean LOAD_TEST_PAGE = true;
+    /** 沉浸式透明系统栏开关（方案A）：true=两栏透明+内容避开两栏（品牌蓝带，全面屏视觉）；
+     *  false=传统模式：系统栏不透明、窗口不延伸栏后（经典布局）。SplashActivity 同步引用 */
+    public static final boolean IMMERSIVE_BARS = false;
     private WebView webView;
     private final int PICK_REQUEST = 10011;
     ValueCallback<Uri> mFilePathCallback;
@@ -162,22 +165,29 @@ public class MainActivity extends AppCompatActivity /**implements Scanner.DataLi
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         this.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        // 沉浸式透明系统栏（F-xx）：替代原先 FLAG_FULLSCREEN + 三处连环覆盖的
-        // setSystemUiVisibility——旧序列实际效果互相冲突：遗留 FLAG_FULLSCREEN 在
-        // MIUI 上使窗口不延伸到状态栏后（状态栏区显示系统黑底）；导航栏又被
-        // setNavigationStatusColor 设为深蓝 #004098，深色模式下均呈现为黑条。
-        // 统一为：两栏透明 + 内容延伸至状态栏后（H5 顶栏透出，时间/电量浮于页面上）；
-        // 底部不加 LAYOUT_HIDE_NAVIGATION——内容保持不进导航栏区
-        // （AndroidBug5497Workaround 保证 H5 fixed 底部 tab 不被导航键遮挡）
+        // 方案A——沉浸式透明系统栏 + 内容 inset 避让：替代原先 FLAG_FULLSCREEN +
+        // 三处连环覆盖的 setSystemUiVisibility（旧序列互相冲突：MIUI 上窗口不延伸到
+        // 状态栏后显示黑条；导航栏被设深蓝 #004098，深色模式下均呈黑条）。
+        // 开关 IMMERSIVE_BARS：true=两栏透明+窗口延伸两栏后，WebView fitsSystemWindows
+        // 让页面内容避开两栏，栏后显示 WebView 背景品牌蓝带；false=传统模式
         Window window = getWindow();
         window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-        window.setStatusBarColor(Color.TRANSPARENT);
-        window.setNavigationBarColor(Color.TRANSPARENT);
-        window.getDecorView().setSystemUiVisibility(
-                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                        | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        if (IMMERSIVE_BARS) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            window.setStatusBarColor(Color.TRANSPARENT);
+            window.setNavigationBarColor(Color.TRANSPARENT);
+            // 深蓝带上用白色系统图标（不加 LIGHT_STATUS_BAR）
+            window.getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        } else {
+            // 传统全屏模式（改造前行为）：FLAG_FULLSCREEN 整体隐藏状态栏，
+            // 导航栏保持可见；与方向锁定无冲突（平板横屏同样全屏）
+            window.setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN,
+                    WindowManager.LayoutParams.FLAG_FULLSCREEN);
+            window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        }
         super.onCreate(savedInstanceState);
         // 测试模式跳过版本检查：本地 test.html 验证加载动画时不应请求生产
         // version_url——升级弹窗（versionCode 不等即弹，含"较旧"误判）会
@@ -219,20 +229,13 @@ public class MainActivity extends AppCompatActivity /**implements Scanner.DataLi
 
         int width = displayMetrics.widthPixels;
         int height = displayMetrics.heightPixels;
-        // 智能方向判定（F-33）：平板（Android 官方标准 sw>=600dp，约 7 寸+）强制横屏；
-        // 手机强制竖屏。不按电话模块判定——LTE 版平板有 telephony 会被误判。
-        // 用非传感器常量（LANDSCAPE/PORTRAIT）而非 SENSOR_ 系列：SENSOR_ 系列允许
-        // 传感器 180° 翻转、且会响应 PDA 定制 ROM（如 iData）非标传感器/加速度计
-        // 轴向映射错误导致的"屏幕旋转"。非传感器常量锁死方向，传感器抖动无效。
-        // 注意扫码链路无旋转逻辑与主页方向无关：ScanPlugin 启动扫码前 LOCKED 主页当前方向，
-        // 扫码页继承同一方向并 LOCKED，返回全程无旋转（横竖屏均成立）。
-        android.content.res.Configuration appConfig = getResources().getConfiguration();
-        boolean isTablet = appConfig.smallestScreenWidthDp >= 600
-                || (appConfig.screenLayout & android.content.res.Configuration.SCREENLAYOUT_SIZE_MASK)
-                        >= android.content.res.Configuration.SCREENLAYOUT_SIZE_XLARGE;
-        setRequestedOrientation(isTablet
-                ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        // 智能方向判定（F-33 修订）：平板（Android 官方标准 sw>=600dp，约 7 寸+）目标横屏；
+        // 手机目标竖屏。不按电话模块判定——LTE 版平板有 telephony 会被误判。
+        // 见 applyStableOrientation()：已在目标族时 LOCKED 冻结当前精确旋转——
+        // 家族常量在部分平台/大屏模拟器仍按传感器在族内二选一（0/180 或 90/270），
+        // 传感器抖动会触发族内翻转 + 系统"rotate for better view"提示；LOCKED 后
+        // 进出扫码（扫码页同 LOCKED 冻结同一旋转）零方向切换。
+        applyStableOrientation();
         Log.w(TAG, "onCreate: "+ width+"::"+height);
 //        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
         // 横屏
@@ -582,14 +585,34 @@ public class MainActivity extends AppCompatActivity /**implements Scanner.DataLi
     protected void onResume() {
         super.onResume();
         // PDA（iData 等）定制 ROM 存在忽略/重置 setRequestedOrientation 的行为：
-        // 每次回前台重申方向，防御屏幕旋转
+        // 每次回前台重申方向，防御屏幕旋转（在族即冻结，异位才拉回）
+        applyStableOrientation();
+    }
+
+    /**
+     * 方向策略（F-33/F-19 修订）：目标族 = 平板横屏 / 手机竖屏。
+     * 当前 display 已在目标族 → SCREEN_ORIENTATION_LOCKED 冻结当前精确旋转：
+     * 家族常量（LANDSCAPE 等）在部分平台/大屏模拟器仍按传感器在族内二选一
+     * （0/180 或 90/270），虚拟传感器抖动/延迟初始化会触发族内翻转并伴随系统
+     * "rotate for better view"提示；LOCKED 后传感器完全免疫，且扫码链路
+     * （扫码页继承宿主方向请求）进出零切换。
+     * 不在目标族（冷启动传感器异位/PDA ROM 重置/异常恢复）→ 家族常量拉回，
+     * 下次 resume 到族后再冻结。
+     */
+    private void applyStableOrientation() {
         android.content.res.Configuration appConfig = getResources().getConfiguration();
         boolean tablet = appConfig.smallestScreenWidthDp >= 600
                 || (appConfig.screenLayout & android.content.res.Configuration.SCREENLAYOUT_SIZE_MASK)
                         >= android.content.res.Configuration.SCREENLAYOUT_SIZE_XLARGE;
-        setRequestedOrientation(tablet
-                ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        boolean curLandscape = appConfig.orientation
+                == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+        if (curLandscape == tablet) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LOCKED);
+        } else {
+            setRequestedOrientation(tablet
+                    ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        }
     }
 
 

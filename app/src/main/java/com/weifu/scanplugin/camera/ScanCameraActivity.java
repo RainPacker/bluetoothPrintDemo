@@ -236,9 +236,11 @@ public class ScanCameraActivity extends AppCompatActivity {
     }
 
     /**
-     * 方向锁定策略（F-19 终版）：
-     * 1. Intent 指定了方向（landscape/portrait 显式值）→ 直接锁定；
-     * 2. 未指定（auto）→ SCREEN_ORIENTATION_LOCKED：锁定当前实际显示方向，
+     * 方向锁定策略（F-19 修订版）：
+     * 1. ScanPlugin 传入宿主方向请求（常态 LOCKED——扫码页冻结同一精确旋转，
+     *    进出扫码零方向切换）；外部直启带 landscape/portrait 常量时按常量锁死；
+     *    onStart 重申（系统配置变化重建后仍生效）。
+     * 2. EXTRA 缺失 → SCREEN_ORIENTATION_LOCKED：锁定当前实际显示方向，
      *    之后忽略一切传感器变化。
      *    不可用 SENSOR_LANDSCAPE/SENSOR_PORTRAIT 兜底——它们响应传感器族内翻转，
      *    模拟器虚拟传感器延迟初始化/抖动时，扫码页会在几秒后突然 180° 旋转。
