@@ -211,6 +211,9 @@ public class MainActivity extends AppCompatActivity /**implements Scanner.DataLi
         int height = displayMetrics.heightPixels;
         // 智能方向判定（F-33）：平板（Android 官方标准 sw>=600dp，约 7 寸+）强制横屏；
         // 手机强制竖屏。不按电话模块判定——LTE 版平板有 telephony 会被误判。
+        // 用非传感器常量（LANDSCAPE/PORTRAIT）而非 SENSOR_ 系列：SENSOR_ 系列允许
+        // 传感器 180° 翻转、且会响应 PDA 定制 ROM（如 iData）非标传感器/加速度计
+        // 轴向映射错误导致的"屏幕旋转"。非传感器常量锁死方向，传感器抖动无效。
         // 注意扫码链路无旋转逻辑与主页方向无关：ScanPlugin 启动扫码前 LOCKED 主页当前方向，
         // 扫码页继承同一方向并 LOCKED，返回全程无旋转（横竖屏均成立）。
         android.content.res.Configuration appConfig = getResources().getConfiguration();
@@ -218,8 +221,8 @@ public class MainActivity extends AppCompatActivity /**implements Scanner.DataLi
                 || (appConfig.screenLayout & android.content.res.Configuration.SCREENLAYOUT_SIZE_MASK)
                         >= android.content.res.Configuration.SCREENLAYOUT_SIZE_XLARGE;
         setRequestedOrientation(isTablet
-                ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                : ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
+                ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         Log.w(TAG, "onCreate: "+ width+"::"+height);
 //        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
         // 横屏
@@ -568,7 +571,15 @@ public class MainActivity extends AppCompatActivity /**implements Scanner.DataLi
     @Override
     protected void onResume() {
         super.onResume();
-
+        // PDA（iData 等）定制 ROM 存在忽略/重置 setRequestedOrientation 的行为：
+        // 每次回前台重申方向，防御屏幕旋转
+        android.content.res.Configuration appConfig = getResources().getConfiguration();
+        boolean tablet = appConfig.smallestScreenWidthDp >= 600
+                || (appConfig.screenLayout & android.content.res.Configuration.SCREENLAYOUT_SIZE_MASK)
+                        >= android.content.res.Configuration.SCREENLAYOUT_SIZE_XLARGE;
+        setRequestedOrientation(tablet
+                ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
     }
 
 

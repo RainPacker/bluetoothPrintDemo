@@ -56,14 +56,14 @@ public class SplashActivity extends AppCompatActivity {
         TelephonyManager telephonyManager = (TelephonyManager) this.getSystemService(Context.TELEPHONY_SERVICE);
       //  setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
         // 智能方向判定：与 MainActivity 保持一致——平板（sw>=600dp 或 XLARGE）横屏，
-        // 手机竖屏。修复广告屏在手机上短暂横屏后跳竖屏的问题
+        // 手机竖屏。用非传感器常量（同 MainActivity：PDA 定制 ROM 传感器非标会触发旋转）
         android.content.res.Configuration appConfig = getResources().getConfiguration();
         boolean isTablet = appConfig.smallestScreenWidthDp >= 600
                 || (appConfig.screenLayout & android.content.res.Configuration.SCREENLAYOUT_SIZE_MASK)
                         >= android.content.res.Configuration.SCREENLAYOUT_SIZE_XLARGE;
         setRequestedOrientation(isTablet
-                ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                : ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
+                ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
 //        if (telephonyManager.getPhoneType() == TelephonyManager.PHONE_TYPE_NONE) {
 //            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
 //        } else {

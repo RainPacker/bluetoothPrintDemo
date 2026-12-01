@@ -34,16 +34,22 @@
         android:usesCleartextTraffic="true"
         tools:targetApi="m">
         <uses-library android:name="com.symbol.emdk" android:required="false"/>
-        <!-- 开屏广告屏：完整刷一轮油漆到全彩（2s），随后跳主屏 -->
-        <activity android:name=".SplashActivity"  android:exported="true"  >
+        <!-- 开屏广告屏：完整刷一轮油漆到全彩（2s），随后跳主屏。
+             configChanges：PDA 定制 ROM 发生旋转事件时不重建（不重走广告流程） -->
+        <activity android:name=".SplashActivity"  android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" >
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
 
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <!-- 主屏：刷油漆动画进度绑定 WebView 真实加载进度（onProgressChanged 驱动） -->
-        <activity android:name=".MainActivity"  android:windowSoftInputMode="adjustPan"  ></activity>
+        <!-- 主屏：刷油漆动画进度绑定 WebView 真实加载进度（onProgressChanged 驱动）。
+             configChanges：万一收到旋转事件时 Activity 不重建、WebView 不重载
+             （重建会导致页面闪回 loading），方向由 onCreate/onResume 非传感器常量锁死 -->
+        <activity android:name=".MainActivity"
+            android:windowSoftInputMode="adjustPan"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" ></activity>
         <!-- 【无感替换】旧 MyScan 扫码页已删除，由 ScanPlugin 的 ScanCameraActivity 替代 -->
         <!-- 新扫码插件相机页：方向锁定策略——Manifest 用 unspecified（尊重系统自动旋转开关，
              启动瞬间与宿主 unspecified 行为一致，无方向跳变），onCreate 中代码无条件锁定实际方向。
@@ -57,7 +63,6 @@
             android:authorities="com.weifu.momtt.fileprovider"
             android:name="androidx.core.content.FileProvider"
             android:grantUriPermissions="true"
-            android:screenOrientation="fullSensor"
             android:exported="false">
             <meta-data
                 android:name="android.support.FILE_PROVIDER_PATHS"
