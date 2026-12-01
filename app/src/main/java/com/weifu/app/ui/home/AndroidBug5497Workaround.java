@@ -30,15 +30,13 @@ public class AndroidBug5497Workaround {
     private void possiblyResizeChildOfContent() {
         int usableHeightNow = computeUsableHeight();
         if (usableHeightNow != usableHeightPrevious) {
-            int usableHeightSansKeyboard = mChildOfContent.getRootView().getHeight();
-            int heightDifference = usableHeightSansKeyboard - usableHeightNow;
-            if (heightDifference > (usableHeightSansKeyboard/4)) {
-
-                frameLayoutParams.height = usableHeightSansKeyboard - heightDifference;
-            } else {
-
-                frameLayoutParams.height = usableHeightSansKeyboard;
-            }
+            // 修复底部被虚拟按键遮挡：content 高度统一按可视高度（getWindowVisibleDisplayFrame，
+            // 已避开状态栏与导航栏）。原版在"无键盘"分支取 rootView 全屏高——沉浸式全屏下
+            // rootView 铺满整屏（含导航栏区域），会把 content 拉到导航栏后面，
+            // 导致 WebView 内 H5 页面 fixed 底部的 tab 菜单被系统导航栏遮住。
+            // 键盘弹出分支（rootHeight - heightDifference）的计算结果本就等于 usableHeightNow，
+            // 两个分支统一，不再需要 1/4 屏阈值判断。
+            frameLayoutParams.height = usableHeightNow;
             mChildOfContent.requestLayout();
             usableHeightPrevious = usableHeightNow;
         }
