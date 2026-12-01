@@ -34,19 +34,19 @@
         android:usesCleartextTraffic="true"
         tools:targetApi="m">
         <uses-library android:name="com.symbol.emdk" android:required="false"/>
-        <!-- 开屏广告屏：完整刷一轮油漆到全彩（2s），随后跳主屏 -->
-        <activity android:name=".SplashActivity"  android:exported="true"  >
+        <!-- 开屏广告屏：完整刷一轮油漆到全彩（2s），随后跳主屏。强制竖屏 -->
+        <activity android:name=".SplashActivity"  android:exported="true"  android:screenOrientation="portrait"  >
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
 
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <!-- 主屏：刷油漆动画进度绑定 WebView 真实加载进度（onProgressChanged 驱动） -->
-        <activity android:name=".MainActivity"  android:windowSoftInputMode="adjustPan"  ></activity>
+        <!-- 主屏：刷油漆动画进度绑定 WebView 真实加载进度（onProgressChanged 驱动）。强制竖屏 -->
+        <activity android:name=".MainActivity"  android:screenOrientation="portrait"  android:windowSoftInputMode="adjustPan"  ></activity>
         <!-- 【无感替换】旧 MyScan 扫码页已删除，由 ScanPlugin 的 ScanCameraActivity 替代 -->
-        <!-- 新扫码插件相机页：方向锁定策略——Manifest 用 unspecified（尊重系统自动旋转开关，
-             启动瞬间与宿主 unspecified 行为一致，无方向跳变），onCreate 中代码无条件锁定实际方向。
+        <!-- 新扫码插件相机页：方向锁定策略——Manifest 用 unspecified（启动瞬间继承宿主锁定方向
+             （现宿主为竖屏），无方向跳变），onCreate 中代码无条件锁定实际方向。
              注意：不可用 fullSensor，它会无视"自动旋转"开关，启动瞬间按传感器方向渲染，
              随后代码锁定矫正会造成旋转跳转（模拟器上必现） -->
         <activity android:name="com.weifu.scanplugin.camera.ScanCameraActivity"
@@ -57,7 +57,6 @@
             android:authorities="com.weifu.iwmsldx.fileprovider"
             android:name="androidx.core.content.FileProvider"
             android:grantUriPermissions="true"
-            android:screenOrientation="fullSensor"
             android:exported="false">
             <meta-data
                 android:name="android.support.FILE_PROVIDER_PATHS"

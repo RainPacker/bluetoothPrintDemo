@@ -11,7 +11,6 @@ import android.graphics.drawable.Drawable;
 import android.os.Handler;
 import android.os.Bundle;
 import android.os.Looper;
-import android.telephony.TelephonyManager;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.MotionEvent;
@@ -53,17 +52,9 @@ public class SplashActivity extends AppCompatActivity {
 
         int width = displayMetrics.widthPixels;
         int height = displayMetrics.heightPixels;
-        TelephonyManager telephonyManager = (TelephonyManager) this.getSystemService(Context.TELEPHONY_SERVICE);
-      //  setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
-        // 智能方向判定：与 MainActivity 保持一致——平板（sw>=600dp 或 XLARGE）横屏，
-        // 手机竖屏。修复广告屏在手机上短暂横屏后跳竖屏的问题
-        android.content.res.Configuration appConfig = getResources().getConfiguration();
-        boolean isTablet = appConfig.smallestScreenWidthDp >= 600
-                || (appConfig.screenLayout & android.content.res.Configuration.SCREENLAYOUT_SIZE_MASK)
-                        >= android.content.res.Configuration.SCREENLAYOUT_SIZE_XLARGE;
-        setRequestedOrientation(isTablet
-                ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                : ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
+        // 强制竖屏（用户反馈旋转问题）：与 MainActivity 保持一致，统一锁定竖屏，
+        // 屏蔽传感器旋转（含 180° 翻转）。Manifest 中同步锁定 portrait，启动瞬间即竖屏。
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
 //        if (telephonyManager.getPhoneType() == TelephonyManager.PHONE_TYPE_NONE) {
 //            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
 //        } else {
