@@ -162,12 +162,22 @@ public class MainActivity extends AppCompatActivity /**implements Scanner.DataLi
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         this.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        this.getWindow().setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN,
-                WindowManager.LayoutParams.FLAG_FULLSCREEN);
-        this.makeStatusBarTransparent(this);
-        setFullscreen(true, true);
-        setAndroidNativeLightStatusBar(this, true);
-//        getWindow().setNavigationBarColor(Color.parseColor("#004098"));
+        // 沉浸式透明系统栏（F-xx）：替代原先 FLAG_FULLSCREEN + 三处连环覆盖的
+        // setSystemUiVisibility——旧序列实际效果互相冲突：遗留 FLAG_FULLSCREEN 在
+        // MIUI 上使窗口不延伸到状态栏后（状态栏区显示系统黑底）；导航栏又被
+        // setNavigationStatusColor 设为深蓝 #004098，深色模式下均呈现为黑条。
+        // 统一为：两栏透明 + 内容延伸至状态栏后（H5 顶栏透出，时间/电量浮于页面上）；
+        // 底部不加 LAYOUT_HIDE_NAVIGATION——内容保持不进导航栏区
+        // （AndroidBug5497Workaround 保证 H5 fixed 底部 tab 不被导航键遮挡）
+        Window window = getWindow();
+        window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(Color.TRANSPARENT);
+        window.getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
         super.onCreate(savedInstanceState);
         // 测试模式跳过版本检查：本地 test.html 验证加载动画时不应请求生产
         // version_url——升级弹窗（versionCode 不等即弹，含"较旧"误判）会
