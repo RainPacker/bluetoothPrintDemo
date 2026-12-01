@@ -26,10 +26,24 @@ public class ScanOverlayView extends View {
     private final Paint maskPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint cornerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint laserPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    // 多码绿点（微信交互）：白底圆 + 绿实心圆
+    private final Paint markerBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint markerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF frameRect = new RectF();
     private float cornerLength;
     private float cornerStroke;
+    private float markerRadius;       // 绿心半径 5dp
+    private float markerBgRadius;     // 白底半径 8dp
+    private float markerTouchRadius;  // 点击命中容差 24dp
     private long startTime;
+
+    /** 多码绿点集合（视口像素坐标 {x,y}；负坐标=哨兵，该码在可视区域外，不画不可点） */
+    private java.util.List<float[]> codeMarkers = java.util.Collections.emptyList();
+    /** 绿点点击回调（用户选择第 index 个码） */
+    public interface OnMarkerClickListener {
+        void onMarkerClick(int index);
+    }
+    private OnMarkerClickListener markerClickListener;
     /** 取景框就绪回调（onSizeChanged 计算完成后通知，避免调用方轮询布局） */
     public interface OnFrameReadyListener {
         void onFrameReady(RectF rect);
@@ -52,6 +66,11 @@ public class ScanOverlayView extends View {
         cornerPaint.setStrokeCap(Paint.Cap.ROUND);
         laserPaint.setColor(LASER_COLOR);
         laserPaint.setStrokeWidth(2 * density);
+        markerBgPaint.setColor(0xFFFFFFFF);
+        markerPaint.setColor(CORNER_COLOR); // 与取景框同款绿
+        markerRadius = 5 * density;
+        markerBgRadius = 8 * density;
+        markerTouchRadius = 24 * density;
         startTime = System.currentTimeMillis();
     }
 
@@ -130,7 +149,61 @@ public class ScanOverlayView extends View {
         float y = frameRect.top + frameRect.height() * (0.5f - 0.5f * (float) Math.cos(2 * Math.PI * phase));
         canvas.drawLine(frameRect.left + cornerLength, y, frameRect.right - cornerLength, y, laserPaint);
 
+        // 多码绿点（微信交互）：白底圆 + 绿实心圆，位置随每帧刷新跟手
+        for (float[] m : codeMarkers) {
+            if (m == null || m.length < 2 || m[0] < 0 || m[1] < 0) {
+                continue;
+            }
+            canvas.drawCircle(m[0], m[1], markerBgRadius, markerBgPaint);
+            canvas.drawCircle(m[0], m[1], markerRadius, markerPaint);
+        }
+
         postInvalidateOnAnimation();
+    }
+
+    /**
+     * 设置多码绿点集合（视口像素坐标）。传 null 清除
+     */
+    public void setCodeMarkers(java.util.List<float[]> markers) {
+        this.codeMarkers = markers == null
+                ? java.util.Collections.emptyList() : markers;
+        invalidate();
+    }
+
+    /** 清除绿点（多码消失/选择完成） */
+    public void clearCodeMarkers() {
+        setCodeMarkers(null);
+    }
+
+    public void setOnMarkerClickListener(OnMarkerClickListener l) {
+        this.markerClickListener = l;
+    }
+
+    @Override
+    public boolean onTouchEvent(android.view.MotionEvent event) {
+        if (event.getAction() == android.view.MotionEvent.ACTION_DOWN
+                && !codeMarkers.isEmpty() && markerClickListener != null) {
+            float x = event.getX(), y = event.getY();
+            int best = -1;
+            float bestD = markerTouchRadius;
+            for (int i = 0; i < codeMarkers.size(); i++) {
+                float[] m = codeMarkers.get(i);
+                if (m == null || m.length < 2 || m[0] < 0 || m[1] < 0) {
+                    continue;
+                }
+                float d = (float) Math.hypot(m[0] - x, m[1] - y);
+                if (d < bestD) {
+                    bestD = d;
+                    best = i;
+                }
+            }
+            if (best >= 0) {
+                markerClickListener.onMarkerClick(best);
+                return true;
+            }
+        }
+        // 无绿点/未命中：不消费，事件穿透到下层预览（点对焦 + 双指缩放不受影响）
+        return false;
     }
 
     private void drawCorners(Canvas canvas) {

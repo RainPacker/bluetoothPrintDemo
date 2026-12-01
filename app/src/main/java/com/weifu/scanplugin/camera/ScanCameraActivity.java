@@ -103,11 +103,19 @@ public class ScanCameraActivity extends AppCompatActivity {
 
     private PreviewView previewView;
     private ScanOverlayView overlayView;
+    // 多码定格层（微信式多选画面静止）
+    private ImageView freezeView;
     private View torchButton;
     private View albumButton;
     private View flipButton;
     private ImageView torchIcon;
     private TextView dpmBadge;
+    // 相机 use case 字段化：多码定格需解绑（preview+analysis 同时停帧=传感器
+    // 停止输出，真省电），重绑（翻转/选择完成/相册恢复）复用 bindCamera
+    private Preview previewUseCase;
+    private ImageAnalysis analysisUseCase;
+    // 多码定格中（微信交互：画面静止等待用户点击绿点选择）
+    private boolean frozenMulti = false;
 
     // 解码线程（自动变焦回调）与主线程（bindCamera）跨线程访问，volatile 保证可见性
     private volatile Camera camera;
@@ -271,6 +279,7 @@ public class ScanCameraActivity extends AppCompatActivity {
     private void bindViews() {
         previewView = findViewById(R.id.preview_view);
         overlayView = findViewById(R.id.overlay_view);
+        freezeView = findViewById(R.id.freeze_view);
         torchButton = findViewById(R.id.btn_torch);
         albumButton = findViewById(R.id.btn_album);
         flipButton = findViewById(R.id.btn_flip);
@@ -288,6 +297,9 @@ public class ScanCameraActivity extends AppCompatActivity {
         updateTorchIcon();
         torchButton.setOnClickListener(v -> toggleTorch());
         albumButton.setOnClickListener(v -> pickFromAlbum());
+        // 多码绿点点击选择（微信交互）：decodeEngine 点击时已就绪（延迟读取，
+        // 注册时只绑定 overlay 引用）
+        overlayView.setOnMarkerClickListener(this::onMarkerClicked);
         // 前后摄切换（微信风格翻转相机）
         flipButton.setOnClickListener(v -> {
             frontCamera = !frontCamera;
@@ -407,7 +419,8 @@ public class ScanCameraActivity extends AppCompatActivity {
                     return;
                 }
                 Camera cam = camera;
-                if (cam == null) {
+                // 无闪光单元（前摄典型）：开灯无效，直接拦下避免假状态
+                if (cam == null || !cam.getCameraInfo().hasFlashUnit()) {
                     return;
                 }
                 torchOn = true;
@@ -423,6 +436,35 @@ public class ScanCameraActivity extends AppCompatActivity {
                 }
                 mainHandler.post(this::updateTorchIcon);
                 ScanFileLog.log("auto torch applied");
+            });
+            // 多码绿点选择（微信交互）：稳定多码出现 → 定格画面 + 停相机流等待
+            // 用户点击绿点；回调在解码线程，UI 更新统一 post 主线程
+            decodeEngine.setMultiCodeListener(new DecodeEngine.MultiCodeListener() {
+                @Override
+                public void onMultiCodeReady(java.util.List<DecodeEngine.CodeHit> hits, float frameAR) {
+                    mainHandler.post(() -> {
+                        showMultiMarkers(hits, frameAR, true);
+                        freezeScan();
+                    });
+                }
+
+                @Override
+                public void onMultiCodeUpdate(java.util.List<DecodeEngine.CodeHit> hits, float frameAR) {
+                    mainHandler.post(() -> {
+                        if (!frozenMulti) {
+                            showMultiMarkers(hits, frameAR, false);
+                        }
+                    });
+                }
+
+                @Override
+                public void onMultiCodeGone() {
+                    mainHandler.post(() -> {
+                        if (!frozenMulti && overlayView != null) {
+                            overlayView.clearCodeMarkers();
+                        }
+                    });
+                }
             });
             // DPM 模式提高帧处理率：刻印码识别依赖多帧概率累积，200ms 节流（5fps）不足；
             // 文本级跨帧确认需 2 次命中，节流间隔直接决定确认延迟下限
@@ -447,6 +489,19 @@ public class ScanCameraActivity extends AppCompatActivity {
      */
     @androidx.camera.camera2.interop.ExperimentalCamera2Interop
     private void bindCamera() {
+        // 定格残留清理（翻转/相册恢复/选择后重绑共用路径）：
+        // 重绑即恢复 live 扫描，定格层与多码等待状态一并清除
+        frozenMulti = false;
+        if (freezeView != null) {
+            freezeView.setVisibility(View.GONE);
+            freezeView.setImageDrawable(null);
+        }
+        if (decodeEngine != null) {
+            decodeEngine.clearMultiMode();
+        }
+        if (overlayView != null) {
+            overlayView.clearCodeMarkers();
+        }
         try {
             // 连续自动对焦（F-06 识别率关键）：Preview+ImageAnalysis 组合下 CameraX 默认
             // 不启用连续对焦，近距离条码模糊导致识别率低。
@@ -474,6 +529,8 @@ public class ScanCameraActivity extends AppCompatActivity {
                             android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
             ImageAnalysis imageAnalysis = analysisBuilder.build();
             imageAnalysis.setAnalyzer(cameraExecutor, analyzer);
+            previewUseCase = preview;
+            analysisUseCase = imageAnalysis;
 
             CameraSelector selector = frontCamera
                     ? CameraSelector.DEFAULT_FRONT_CAMERA
@@ -481,7 +538,17 @@ public class ScanCameraActivity extends AppCompatActivity {
 
             cameraProvider.unbindAll();
             camera = cameraProvider.bindToLifecycle(this, selector, preview, imageAnalysis);
+            // 无闪光单元的相机（前摄典型）：enableTorch 无效但状态位仍会置真，
+            // 出现"图标显示灯开、实际无灯"的假状态（后摄开灯后翻转 / H5 传
+            // front+torch / 前摄 DPM 暗底自动补光三条路径均会触发）。
+            // 有灯才恢复/保持 torchOn；无灯强制归零并隐藏灯按钮
+            boolean hasFlash = camera.getCameraInfo().hasFlashUnit();
+            if (!hasFlash) {
+                torchOn = false;
+            }
             camera.getCameraControl().enableTorch(torchOn);
+            torchButton.setVisibility(hasFlash ? View.VISIBLE : View.GONE);
+            updateTorchIcon();
             // QR 智能变焦记忆（微信同款）：上次成功识别时的倍率直接生效——
             // 上次扫远处小码放大的倍率，这次打开即到位，无需再等逐级升档。
             // 下次若扫大码（1.0x 即成功）记忆自然回落。DPM 保持 1.0（点距估算自决策）
@@ -755,6 +822,128 @@ public class ScanCameraActivity extends AppCompatActivity {
      * 而真值在多帧中重复出现——同文本跨帧 ≥2 次才确认输出，单帧误读被自然稀释，
      * 解决"同一码每次扫描结果不一样"的问题。代价是确认延迟约 1~2 帧（100~200ms）。
      */
+    /**
+     * 多码绿点显示/位置刷新（微信交互）：
+     * 码中心归一化帧坐标 → 视口像素坐标（PreviewView FILL_CENTER 的逆映射，
+     * 与 DpmImageAnalyzer.resolveRoi 正映射对偶）。
+     * 首次出现（announce）Toast 提示 + 震动；被裁剪区域外的码用哨兵占位保序
+     * （绿点列表与 hits 的 index 严格对齐，点击选择才不会错位）。
+     */
+    /**
+     * 多码定格（微信式）：预览最后一帧截图铺满定格层，随后解绑 preview +
+     * analysis 两个 use case —— 相机停止向 surface 送帧、分析流停止出帧，
+     * 传感器不再为扫码流工作（真正省电，而非只丢帧）。
+     * 解码/绿点/补光检测全部停摆：定格即"等用户选择"的终态
+     * （微信语义：多码不自动出码、不自动退出，back 键退出）。
+     * SurfaceView 模式 getBitmap 返回 null 时降级为只停流不定格（预览黑屏
+     * 风险换画面静止，此处选保画面：TextureView 设备全功能）。
+     */
+    private void freezeScan() {
+        if (frozenMulti || finished || cameraProvider == null) {
+            return;
+        }
+        frozenMulti = true;
+        try {
+            android.graphics.Bitmap snapshot = previewView.getBitmap();
+            if (snapshot != null && freezeView != null) {
+                freezeView.setImageBitmap(snapshot);
+                freezeView.setVisibility(View.VISIBLE);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "freeze snapshot failed", t);
+        }
+        try {
+            cameraProvider.unbind(previewUseCase, analysisUseCase);
+            previewUseCase = null;
+            analysisUseCase = null;
+            ScanFileLog.log("multiCode frozen (camera streams unbound)");
+        } catch (Throwable t) {
+            Log.w(TAG, "unbind on freeze failed", t);
+        }
+        // 停周期对焦（相机已解绑，对焦请求只会报错）
+        stopAutoFocus();
+    }
+
+    /**
+     * 解除定格（连续模式选择后恢复扫描 / 翻转 / 相册恢复）：
+     * 清定格层与多码状态后重绑相机流。
+     * 必须在主线程调用（bindCamera 主线程）
+     */
+    private void unfreezeScan() {
+        if (!frozenMulti) {
+            return;
+        }
+        frozenMulti = false;
+        if (freezeView != null) {
+            freezeView.setVisibility(View.GONE);
+            freezeView.setImageDrawable(null);
+        }
+        if (decodeEngine != null) {
+            decodeEngine.clearMultiMode();
+        }
+        if (overlayView != null) {
+            overlayView.clearCodeMarkers();
+        }
+        if (cameraProvider != null && !finished) {
+            bindCamera();
+        }
+    }
+
+    private void showMultiMarkers(java.util.List<DecodeEngine.CodeHit> hits, float frameAR,
+                                  boolean announce) {
+        if (finished || overlayView == null || hits == null || hits.size() < 2) {
+            return;
+        }
+        int vw = overlayView.getWidth(), vh = overlayView.getHeight();
+        if (vw <= 0 || vh <= 0 || frameAR <= 0) {
+            return;
+        }
+        float viewAR = vw / (float) vh;
+        float visW = Math.min(1f, viewAR / frameAR);
+        float visH = Math.min(1f, frameAR / viewAR);
+        java.util.List<float[]> pts = new java.util.ArrayList<>(hits.size());
+        for (DecodeEngine.CodeHit h : hits) {
+            // 帧归一化 → 视口归一化：FILL_CENTER 等比缩放 + 居中裁剪的逆变换
+            float vx = (h.nx - 0.5f) / visW + 0.5f;
+            float vy = (h.ny - 0.5f) / visH + 0.5f;
+            if (vx < 0 || vx > 1 || vy < 0 || vy > 1) {
+                // FILL_CENTER 裁剪区域外：屏幕不可见，哨兵占位（保 index 对齐）
+                pts.add(new float[]{-999f, -999f});
+            } else {
+                pts.add(new float[]{vx * vw, vy * vh});
+            }
+        }
+        overlayView.setCodeMarkers(pts);
+        if (announce) {
+            Toast.makeText(this, "发现 " + hits.size() + " 个码，点击绿点选择",
+                    Toast.LENGTH_SHORT).show();
+            vibrate();
+        }
+    }
+
+    /**
+     * 用户点击绿点选择第 index 个码（微信交互）：
+     * 用户主动选择 = 最高确认等级，直接构造结果走输出通路
+     */
+    private void onMarkerClicked(int index) {
+        java.util.List<DecodeEngine.CodeHit> hits =
+                decodeEngine != null ? decodeEngine.getMultiHits() : null;
+        if (hits == null || index < 0 || index >= hits.size()) {
+            return;
+        }
+        DecodeEngine.CodeHit hit = hits.get(index);
+        if (hit == null || hit.text == null || hit.text.isEmpty()) {
+            return;
+        }
+        overlayView.clearCodeMarkers();
+        decodeEngine.clearMultiMode();
+        com.google.zxing.Result r = new com.google.zxing.Result(
+                hit.text, null, new com.google.zxing.ResultPoint[0],
+                hit.format == null ? com.google.zxing.BarcodeFormat.QR_CODE : hit.format,
+                System.currentTimeMillis());
+        onDecodeResult(r);
+    }
+
     private void onDecodeResult(Result result) {
         if (finished || result == null) {
             return;
@@ -814,6 +1003,10 @@ public class ScanCameraActivity extends AppCompatActivity {
         }
         if (!continuous) {
             finishWithSuccess();
+        } else if (frozenMulti) {
+            // 多码定格状态下选择出码（连续模式）：解除定格重绑相机流，
+            // 定格层清除 + 多码状态复位由 unfreezeScan 内部完成
+            mainHandler.postDelayed(this::unfreezeScan, 1200);
         } else {
             // 连续模式：短暂暂停分析后继续
             if (analyzer != null) {

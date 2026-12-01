@@ -10,6 +10,16 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <!-- 多码定格层（微信式）：出现多码待选择时显示预览最后一帧截图，
+         同时解绑相机流（传感器停帧省电）。位于取景框遮罩之下、绿点之上 -->
+    <ImageView
+        android:id="@+id/freeze_view"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:scaleType="fitXY"
+        android:visibility="gone"
+        android:contentDescription="多码选择定格" />
+
     <com.weifu.scanplugin.camera.ScanOverlayView
         android:id="@+id/overlay_view"
         android:layout_width="match_parent"

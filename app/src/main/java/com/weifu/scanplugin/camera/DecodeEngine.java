@@ -97,7 +97,6 @@ class DecodeEngine {
     interface LightRequestListener {
         void onAutoTorchRequest(boolean on);
     }
-
     private volatile LightRequestListener lightListener;
     // 暗底持续起始时刻（自动补光判定，仅解码线程访问）
     private long darkSinceMs = 0;
@@ -106,6 +105,63 @@ class DecodeEngine {
 
     void setLightListener(LightRequestListener l) {
         this.lightListener = l;
+    }
+
+    // ===== 多码绿点选择（微信交互）=====
+    /** 多码命中快照：归一化帧坐标（旋转矫正后），不可变、跨线程共享 */
+    static final class CodeHit {
+        final String text;
+        final com.google.zxing.BarcodeFormat format;
+        final float nx, ny; // 矫正后帧内中心 [0,1]
+        CodeHit(String text, com.google.zxing.BarcodeFormat format, float nx, float ny) {
+            this.text = text;
+            this.format = format;
+            this.nx = nx;
+            this.ny = ny;
+        }
+    }
+
+    /**
+     * 多码选择监听（解码线程回调，实现方 post 主线程更新 UI）。
+     * 微信语义：画面出现 ≥2 个码（连续 3 帧稳定）→ 显示绿点等待用户点击选择，
+     * 期间不自动出码；码移动时位置刷新跟手；码消失/剩单码 → 退出恢复自动识别。
+     */
+    interface MultiCodeListener {
+        /** 稳定多码出现（首次触发，含 Toast 提示）。frameAR = 矫正后帧宽高比 */
+        void onMultiCodeReady(java.util.List<CodeHit> hits, float frameAR);
+        /** 多码集合/位置变化（刷新绿点） */
+        void onMultiCodeUpdate(java.util.List<CodeHit> hits, float frameAR);
+        /** 多码消失（清除绿点，恢复自动识别） */
+        void onMultiCodeGone();
+    }
+
+    private volatile MultiCodeListener multiCodeListener;
+    /** 当前绿点集合快照（Activity 点击选择时读取） */
+    private volatile java.util.List<CodeHit> multiHits;
+    /** 多码等待选择中（抑制一切自动出码） */
+    private volatile boolean multiSelectActive;
+    // 计数仅解码线程访问（clearMultiMode 主线程重置可能竞态，后果最多多等几帧，无害）
+    private int multiStableFrames = 0;
+    private int multiMissFrames = 0;
+    private static final int MULTI_STABLE_FRAMES = 3;  // 触发：连续 3 帧 ≥2 码（~300ms）
+    private static final int MULTI_GONE_FRAMES = 12;   // 退出：连续 12 帧无多码（~1.2s）
+    /** 矫正后帧宽高比（绿点逆映射用，解码线程写 volatile 读） */
+    private volatile float lastFrameAR = 1f;
+
+    void setMultiCodeListener(MultiCodeListener l) {
+        this.multiCodeListener = l;
+    }
+
+    java.util.List<CodeHit> getMultiHits() {
+        return multiHits;
+    }
+
+    /** 用户选择完成/离开多码场景：清除等待状态（主线程调用） */
+    void clearMultiMode() {
+        multiSelectActive = false;
+        multiHits = null;
+        multiStableFrames = 0;
+        multiMissFrames = 0;
     }
 
     /**
@@ -157,9 +213,12 @@ class DecodeEngine {
             return;
         }
         if (small && smallPitchStreak >= 2) {
-            // 目标倍率 0.5 步进：pitchEst=4→2.5x、5→2.0x、7→1.5x
+            // 目标倍率 0.5 步进：pitchEst=4→2.5x、5→2.0x、7→1.5x。
+            // 极小点距（≤5）下限提到 2.5：dg 层命中需要光学放大 + 软放大的
+            // 组合点距（真机 flash_dark 15:52 会话：zoom 1.5→2.0 两步走各触发
+            // 一次 AE 重收敛，24.6s 才凑中好帧；一次到位 2.5 少一轮 AE 收敛）
             float target = Math.round(9.5f / pitchEst * 2f) / 2f;
-            target = Math.max(1.5f, Math.min(AUTO_ZOOM_MAX, target));
+            target = Math.max(pitchEst <= 5 ? 2.5f : 1.5f, Math.min(AUTO_ZOOM_MAX, target));
             if (target <= lastZoomRatio + 0.05f) {
                 return; // 只升不降：pitchEst 在阈值边缘波动时避免反复横跳
             }
@@ -525,6 +584,29 @@ class DecodeEngine {
     }
 
     /**
+     * 主动清除过期的 pending 确认条目（每帧入口调用，O(表大小)≤48）。
+     * 见 decodeYuv 入口注释：被动 TTL 检查在快层全 miss 场景失效导致
+     * confirming 永久锁死 main 层
+     */
+    private void expirePendingConfirms(long now) {
+        if (dmHitCounts.isEmpty()) {
+            return;
+        }
+        boolean removed = false;
+        for (java.util.Iterator<java.util.Map.Entry<String, long[]>> it
+                = dmHitCounts.entrySet().iterator(); it.hasNext(); ) {
+            if (now - it.next().getValue()[1] > DM_CONFIRM_TTL_MS) {
+                it.remove();
+                removed = true;
+            }
+        }
+        if (removed) {
+            ScanFileLog.log("dm pending expired (no re-hit in "
+                    + DM_CONFIRM_TTL_MS + "ms)");
+        }
+    }
+
+    /**
      * 解码 YUV 帧的 Y 平面数据
      *
      * @param yPlane         Y 平面数据
@@ -562,6 +644,16 @@ class DecodeEngine {
             Log.i(TAG, dims);
             ScanFileLog.log(dims);
         }
+        // pending 主动过期清扫：TTL 原本只在"同文本再次进 confirmCameraResult"
+        // 时被动检查——快层全 miss 的场景（flash_dark 黑底亮点码：cpp1/g1/cppSm
+        // 对负片极性无响应）pending 文本永远不再进来 → dmHitCounts 永不清空 →
+        // confirming 永久 true → main 层（唯一能命中该码的层）被永久 skip
+        // （真机 15:45:18 pending [m1] 后 13 秒全 skip，死锁直到用户放弃）。
+        // 每帧入口主动清除老化条目：死锁变成"每 TTL(2s) 重试一轮"，main 层
+        // 重新获得命中机会
+        expirePendingConfirms(android.os.SystemClock.elapsedRealtime());
+        // 矫正后帧宽高比（多码绿点逆映射用）
+        lastFrameAR = width / (float) height;
 
         // ===== 第 1 层：zxing-cpp 主引擎（全分辨率）=====
         // 真机日志验证（小米 1200x1600 帧）：全分辨率 cpp1/g1 是 DotPeen DM 的
@@ -574,7 +666,18 @@ class DecodeEngine {
         long t0 = android.os.SystemClock.elapsedRealtime();
         // 全帧 Bitmap 复用（c1/g1/cppF 三层共用一张，省 2 次 1.9MP 转换）
         android.graphics.Bitmap fullBmp = grayToBitmap(gray, width, height);
-        Result result = cppDecodeInRoi(fullBmp, cppReader, roi, "c1");
+        // 非 DPM：cpp1 全格式层兼做多码检测（微信绿点交互）；DPM：cppReader 是
+        // DM-only，多码检测由下方 cppF 全格式层承担
+        Result result;
+        if (dpmMode) {
+            result = cppDecodeInRoi(fullBmp, cppReader, roi, "c1");
+        } else {
+            java.util.List<CodeHit> mHits = readMultiHits(fullBmp, cppReader, roi);
+            if (handleMultiCode(mHits)) {
+                return null; // 多码帧：不自动出码、不触发变焦升档
+            }
+            result = (mHits != null && !mHits.isEmpty()) ? hitToResult(mHits.get(0)) : null;
+        }
         long t1 = android.os.SystemClock.elapsedRealtime();
         Log.d(TAG, "cpp1 " + (t1 - t0) + "ms hit=" + (result != null));
         ScanFileLog.log("cpp1 " + (t1 - t0) + "ms hit=" + (result != null));
@@ -623,14 +726,19 @@ class DecodeEngine {
         // 伪 QR 需连续两帧读出同一文本才输出，误读防线与 cppSm 一致。
         // 位置过滤沿用 cppDecodeInRoi（码须在取景框内，与 cpp1/g1 同标准）。
         // 成本：全帧全格式一趟 ~80~200ms（miss 帧摊薄，尾层软时限自动压缩）；
-        // QR 命中帧直接短路后续秒级级联，净收益为正
+        // QR 命中帧直接短路后续秒级级联，净收益为正。
+        // DPM 模式的多码检测（微信绿点）也由本层承担：全格式 read 天然返回全部命中
         {
             long tF = android.os.SystemClock.elapsedRealtime();
-            Result qrHit = cppDecodeInRoi(fullBmp, cppReaderQr, roi, "cppF");
+            java.util.List<CodeHit> mHits = readMultiHits(fullBmp, cppReaderQr, roi);
             String fLog = "cppF " + (android.os.SystemClock.elapsedRealtime() - tF)
-                    + "ms hit=" + (qrHit != null);
+                    + "ms hits=" + (mHits == null ? 0 : mHits.size());
             Log.d(TAG, fLog);
             ScanFileLog.log(fLog);
+            if (handleMultiCode(mHits)) {
+                return null; // 多码绿点交互接管：等待用户点击选择
+            }
+            Result qrHit = (mHits != null && !mHits.isEmpty()) ? hitToResult(mHits.get(0)) : null;
             if (qrHit != null) {
                 Result confirmed = confirmCameraResult(qrHit, "cppF");
                 if (confirmed != null) {
@@ -1044,6 +1152,7 @@ class DecodeEngine {
                         return toZxingResult(rr);
                     }
                     rejected++;
+                    logRoiReject(rr, roi);
                 }
                 if (rejected > 0) {
                     // 框外码被过滤的证据（验证有效区域处理是否生效）
@@ -1054,6 +1163,132 @@ class DecodeEngine {
             Log.w(TAG, "cpp decode failed, fallback to java", t);
         }
         return null;
+    }
+
+    /** 位置拒绝诊断（节流：每 30 次打 1 条）：码文本前缀 + 中心/尺寸几何，
+     *  下次真机排查可直接看到"码是谁、在哪、多大"（flash_dark 17s 案例即靠
+     *  此类日志 + rejected 计数定位到特写分支误杀） */
+    private static int roiRejectLogCounter = 0;
+
+    private static void logRoiReject(zxingcpp.BarcodeReader.Result rr, int[] roi) {
+        if (++roiRejectLogCounter % 30 != 1) {
+            return;
+        }
+        try {
+            zxingcpp.BarcodeReader.Position pos = rr.getPosition();
+            if (pos == null || roi == null) {
+                return;
+            }
+            android.graphics.Point tl = pos.getTopLeft(), br = pos.getBottomRight();
+            if (tl == null || br == null) {
+                return;
+            }
+            String t = extractText(rr);
+            ScanFileLog.log("roi-reject '" + (t.length() > 16 ? t.substring(0, 16) : t)
+                    + "' center=" + (tl.x + br.x) / 2 + "," + (tl.y + br.y) / 2
+                    + " roi=" + roi[0] + "," + roi[1] + " " + roi[2] + "x" + roi[3]);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 全帧 read 并收集 ROI 内全部命中（多码绿点用）。
+     * 返回 null = cpp 异常/无结果；列表元素 0..N（≥2 = 多码场景）。
+     */
+    private java.util.List<CodeHit> readMultiHits(Bitmap bitmap, zxingcpp.BarcodeReader reader, int[] roi) {
+        java.util.List<CodeHit> hits = null;
+        try {
+            java.util.List<zxingcpp.BarcodeReader.Result> results =
+                    reader.read(bitmap, new android.graphics.Rect(), 0);
+            if (results != null && !results.isEmpty()) {
+                int fw = bitmap.getWidth(), fh = bitmap.getHeight();
+                hits = new java.util.ArrayList<>(results.size());
+                int rejected = 0;
+                for (zxingcpp.BarcodeReader.Result rr : results) {
+                    if (isPositionInRoi(rr.getPosition(), roi)) {
+                        hits.add(toCodeHit(rr, fw, fh));
+                    } else {
+                        rejected++;
+                        logRoiReject(rr, roi);
+                    }
+                }
+                if (rejected > 0) {
+                    ScanFileLog.log("cpp[multi] roi-filter rejected " + rejected + " code(s)");
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "cpp multi read failed", t);
+        }
+        return hits;
+    }
+
+    /** cpp 结果 → 多码命中（四角均值 = 码中心，归一化到帧坐标） */
+    private static CodeHit toCodeHit(zxingcpp.BarcodeReader.Result rr, int fw, int fh) {
+        com.google.zxing.BarcodeFormat fmt;
+        try {
+            fmt = com.google.zxing.BarcodeFormat.valueOf(rr.getFormat().name());
+        } catch (Exception e) {
+            fmt = com.google.zxing.BarcodeFormat.QR_CODE;
+        }
+        float cx = fw / 2f, cy = fh / 2f;
+        try {
+            zxingcpp.BarcodeReader.Position pos = rr.getPosition();
+            if (pos != null && pos.getTopLeft() != null && pos.getBottomRight() != null) {
+                cx = (pos.getTopLeft().x + pos.getTopRight().x
+                        + pos.getBottomRight().x + pos.getBottomLeft().x) / 4f;
+                cy = (pos.getTopLeft().y + pos.getTopRight().y
+                        + pos.getBottomRight().y + pos.getBottomLeft().y) / 4f;
+            }
+        } catch (Exception ignore) {
+        }
+        return new CodeHit(extractText(rr), fmt, cx / fw, cy / fh);
+    }
+
+    private static Result hitToResult(CodeHit hit) {
+        return new Result(hit.text, null, null, hit.format);
+    }
+
+    /**
+     * 多码检测与选择等待（微信绿点交互）：
+     * 帧内 ROI 命中 ≥2 连续 3 帧 → 触发选择模式（onMultiCodeReady + 绿点）；
+     * 选择模式中每帧刷新绿点位置（码移动跟手）并抑制一切自动出码（微信语义：
+     * 多码不自动跳转）；连续 12 帧无多码 → 退出（onMultiCodeGone）。
+     *
+     * @return true = 多码流程接管本帧（调用方直接返回 null，同时跳过慢层与
+     *         自动变焦升档——多码场景 zoom 乱动反而干扰用户瞄准）
+     */
+    private boolean handleMultiCode(java.util.List<CodeHit> hits) {
+        MultiCodeListener l = multiCodeListener;
+        if (l == null) {
+            return false; // 未注册（无 UI 能力）：保持单码自动行为
+        }
+        int n = hits == null ? 0 : hits.size();
+        if (multiSelectActive) {
+            if (n >= 2) {
+                multiMissFrames = 0;
+                multiHits = hits;
+                l.onMultiCodeUpdate(hits, lastFrameAR);
+            } else if (++multiMissFrames > MULTI_GONE_FRAMES) {
+                multiSelectActive = false;
+                multiHits = null;
+                l.onMultiCodeGone();
+                ScanFileLog.log("multiCode gone");
+            }
+            return true;
+        }
+        if (n >= 2) {
+            if (++multiStableFrames >= MULTI_STABLE_FRAMES) {
+                multiSelectActive = true;
+                multiStableFrames = 0;
+                multiHits = hits;
+                l.onMultiCodeReady(hits, lastFrameAR);
+                ScanFileLog.log("multiCode ready n=" + n);
+            }
+            // 帧内多码但未稳定：同样不自动出码（避免"碰巧出第一个"的随机性）
+            return true;
+        }
+        multiStableFrames = 0;
+        return false;
     }
 
     /**
@@ -1082,12 +1317,22 @@ class DecodeEngine {
         float bh = by1 - by0;
         float cx = (bx0 + bx1) / 2f;
         float cy = (by0 + by1) / 2f;
-        int mx = Math.max(1, roi[2] / 20);
-        int my = Math.max(1, roi[3] / 20);
         if (bw > roi[2] || bh > roi[3]) {
-            // ① 特写大码（码跨框）：中心在框内（含 5% 容差）即有效瞄准
-            return cx >= roi[0] - mx && cx <= roi[0] + roi[2] + mx
-                    && cy >= roi[1] - my && cy <= roi[1] + roi[3] + my;
+            // ① 特写大码（码跨框）：码与框交集 ≥25% 框面积即视为有效瞄准。
+            // 原判定"中心点须在框内"在特写场景过严——码占画面大半、手机略偏时
+            // 码中心常在框外（真机 flash_dark 实测：cpp 快层每帧读出同一码被此
+            // 分支拒绝，只能靠慢层在残缺 ROI 裁剪图上低概率读出，17s 才出码）。
+            // 码大于框时"码覆盖框的大部分"本身就是用户在拍它的证据；
+            // 与框无交集（完全贴框外的背景大码）仍拒绝，框外小码走 ② 面积
+            // 判定不受影响——产线防误读语义不变
+            float jx0 = Math.max(bx0, roi[0]);
+            float jy0 = Math.max(by0, roi[1]);
+            float jx1 = Math.min(bx1, roi[0] + roi[2]);
+            float jy1 = Math.min(by1, roi[1] + roi[3]);
+            if (jx1 <= jx0 || jy1 <= jy0) {
+                return false; // 跨框但与框无交集：完全在框外的贴边大码
+            }
+            return (jx1 - jx0) * (jy1 - jy0) >= 0.25f * roi[2] * roi[3];
         }
         // ② 常规码：与框交集面积 ≥90% 码面积（框外占比 >10% 拒绝）
         float ix0 = Math.max(bx0, roi[0]);
