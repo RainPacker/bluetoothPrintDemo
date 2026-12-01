@@ -208,6 +208,11 @@ public class ScanCameraActivity extends AppCompatActivity {
         // 无条件锁定：EXTRA_ORIENTATION 缺失时按当前实际显示方向兜底，
         // 杜绝 unspecified/fullSensor 状态下扫码页跟随传感器旋转
         applyOrientationLock();
+        // 沉浸式全面屏：隐藏状态栏（扫码全屏取景，微信扫码同款视觉）。
+        // 虚拟导航键不隐藏——按键区常亮提供返回退出路径（微信扫码页导航键同样可见），
+        // 且避免全面屏手势条误触划出；content 不嵌入系统栏（fitsSystemWindows 语义由
+        // 布局层各自处理：相机预览本就全屏铺满，控件按钮区已避开底部导航区）
+        hideStatusBar();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         activeInstance = this;
         setContentView(R.layout.activity_scan_camera);
@@ -501,6 +506,7 @@ public class ScanCameraActivity extends AppCompatActivity {
         }
         if (overlayView != null) {
             overlayView.clearCodeMarkers();
+            overlayView.setScanLineEnabled(true);
         }
         try {
             // 连续自动对焦（F-06 识别率关键）：Preview+ImageAnalysis 组合下 CameraX 默认
@@ -843,6 +849,10 @@ public class ScanCameraActivity extends AppCompatActivity {
             return;
         }
         frozenMulti = true;
+        // 扫描线同步消失（画面已定格，动画扫描线语义不成立）
+        if (overlayView != null) {
+            overlayView.setScanLineEnabled(false);
+        }
         try {
             android.graphics.Bitmap snapshot = previewView.getBitmap();
             if (snapshot != null && freezeView != null) {
@@ -883,9 +893,28 @@ public class ScanCameraActivity extends AppCompatActivity {
         }
         if (overlayView != null) {
             overlayView.clearCodeMarkers();
+            // 恢复扫描线动画（定格结束）
+            overlayView.setScanLineEnabled(true);
         }
         if (cameraProvider != null && !finished) {
             bindCamera();
+        }
+    }
+
+    /** 沉浸式：隐藏状态栏（导航键保留，见 onCreate 注释） */
+    private void hideStatusBar() {
+        getWindow().getDecorView().setSystemUiVisibility(
+                android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | android.view.View.SYSTEM_UI_FLAG_FULLSCREEN);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        // 部分机型（定制 ROM）交互后会把状态栏拉回来，重申沉浸式
+        if (hasFocus) {
+            hideStatusBar();
         }
     }
 

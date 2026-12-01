@@ -39,6 +39,8 @@ public class ScanOverlayView extends View {
 
     /** 多码绿点集合（视口像素坐标 {x,y}；负坐标=哨兵，该码在可视区域外，不画不可点） */
     private java.util.List<float[]> codeMarkers = java.util.Collections.emptyList();
+    /** 扫描线开关（微信式多码定格：画面已静止，扫描线同步消失） */
+    private boolean scanLineEnabled = true;
     /** 绿点点击回调（用户选择第 index 个码） */
     public interface OnMarkerClickListener {
         void onMarkerClick(int index);
@@ -143,11 +145,14 @@ public class ScanOverlayView extends View {
         // 四角边角
         drawCorners(canvas);
 
-        // 扫描线动画
-        float phase = ((System.currentTimeMillis() - startTime) % SCAN_LINE_PERIOD)
-                / SCAN_LINE_PERIOD;
-        float y = frameRect.top + frameRect.height() * (0.5f - 0.5f * (float) Math.cos(2 * Math.PI * phase));
-        canvas.drawLine(frameRect.left + cornerLength, y, frameRect.right - cornerLength, y, laserPaint);
+        // 扫描线动画（多码定格时隐藏：画面静止，扫描线语义已不成立——
+        // 微信多码选择定格时扫描线同样消失）
+        if (scanLineEnabled) {
+            float phase = ((System.currentTimeMillis() - startTime) % SCAN_LINE_PERIOD)
+                    / SCAN_LINE_PERIOD;
+            float y = frameRect.top + frameRect.height() * (0.5f - 0.5f * (float) Math.cos(2 * Math.PI * phase));
+            canvas.drawLine(frameRect.left + cornerLength, y, frameRect.right - cornerLength, y, laserPaint);
+        }
 
         // 多码绿点（微信交互）：白底圆 + 绿实心圆，位置随每帧刷新跟手
         for (float[] m : codeMarkers) {
@@ -173,6 +178,14 @@ public class ScanOverlayView extends View {
     /** 清除绿点（多码消失/选择完成） */
     public void clearCodeMarkers() {
         setCodeMarkers(null);
+    }
+
+    /** 扫描线显示开关（多码定格=true 隐藏，恢复正常扫描=false 显示） */
+    public void setScanLineEnabled(boolean enabled) {
+        if (this.scanLineEnabled != enabled) {
+            this.scanLineEnabled = enabled;
+            invalidate();
+        }
     }
 
     public void setOnMarkerClickListener(OnMarkerClickListener l) {

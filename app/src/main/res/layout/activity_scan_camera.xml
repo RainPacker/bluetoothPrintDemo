@@ -71,14 +71,17 @@
             android:visibility="gone" />
     </LinearLayout>
 
-    <!-- 底部区（微信风格：提示文字 + 图标按钮行） -->
+    <!-- 底部区（微信风格：提示文字 + 图标按钮行）。
+         fitsSystemWindows=true：沉浸式（状态栏隐藏）下随系统 insets 上移，
+         有虚拟导航键的机型自动避让按键区，无虚拟键（手势导航）机型不产生多余空白 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
         android:orientation="vertical"
         android:gravity="center_horizontal"
-        android:paddingBottom="36dp">
+        android:fitsSystemWindows="true"
+        android:paddingBottom="12dp">
 
         <TextView
             android:id="@+id/tv_hint"
