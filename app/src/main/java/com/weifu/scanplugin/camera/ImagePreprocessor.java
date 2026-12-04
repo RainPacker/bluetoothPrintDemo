@@ -240,6 +240,171 @@ final class ImagePreprocessor {
         return threshold;
     }
 
+    /** 投影自相关周期检测的最小/最大滞后（像素）：覆盖 /480 尺度下 3~60px 点距 */
+    private static final int PITCH_MIN_LAG = 3;
+    private static final int PITCH_MAX_LAG = 60;
+    /** 周期峰显著性门槛（峰值 / 零滞后）：无点阵结构（纯噪/虚焦/纯平）低于此值 */
+    private static final double PITCH_MIN_PROMINENCE = 0.18;
+    /**
+     * 倍频甄别：取第一个达到（局部峰）峰值 60% 的局部峰（点距 p 处），而非
+     * 2p/3p——半点距处 comb 无峰（仅为 p 峰的 10~40%），2p 处与 p 等高或略低
+     * （机械抖动图 2p 可高 ~7%），60% 两侧都留足余量
+     */
+    private static final double PITCH_HARMONIC_RATIO = 0.6;
+
+    /**
+     * 点阵码点距估计（像素，返回值与输入图同尺度；调用方自行决定是否先降采样）：
+     * Otsu 全局二值化 → 黑像素列/行投影 → 投影自相关，取周期 = 点距。
+     * <p>
+     * 码点只出现在模块格位上，列（行）黑像素计数在点距处呈 comb 周期，与点径、
+     * 极性（亮底暗点/暗底亮点）、半影都无关；半点距滞后处 comb 无峰（自相关在
+     * p/2 处仅为峰值的 ~10~40%），倍频（2p/3p）与 p 等高——取"第一个达峰值 70%
+     * 的局部峰"即 p。
+     * <p>
+     * 取代原"点径游程中位数 / 0.8"：该系数假设点径恒为点距 0.8 倍，实为渲染/
+     * 拍摄相关（锐利实心圆点 ~0.6 倍 → 点距 14px 被估成 9~11，恰卡在下游
+     * pitch 门两侧：真机相册同图 pitch=9 → pitchNorm 跳过全灭 / pitch=11 →
+     * 命中）；且原实现对未排序游程取中位、细间隙被 run≥2 滤除，估计随机跳动。
+     * 无显著周期（虚焦/无码/纯噪）返回 -1。
+     */
+    static int estimateDotPitch(byte[] gray, int width, int height) {
+        try {
+            int factor = Math.max(1, width / 480);
+            int w = width / factor, h = height / factor;
+            if (w < 100 || h < 100) {
+                return -1;
+            }
+            // factor=1 时 downscale 原样返回入参——本函数只读不写，但保持克隆语义
+            // 与旧实现 caller 图不被修改的预期一致（相册路径之后还要跑 dg/链族）
+            byte[] img = factor == 1 ? gray : downscale(gray, width, height, factor);
+            // Otsu 全局阈值而非 adaptiveThreshold：局部窗口与点径相当时会把
+            // 大点切碎（点径 12px ≈ 窗口 15px 的生成图/特写照）
+            int otsu = otsuThreshold(img);
+            int[] colP = new int[w], rowP = new int[h];
+            for (int y = 0; y < h; y++) {
+                int base = y * w;
+                for (int x = 0; x < w; x++) {
+                    if ((img[base + x] & 0xFF) < otsu) {
+                        colP[x]++;
+                        rowP[y]++;
+                    }
+                }
+            }
+            int maxLag = Math.min(PITCH_MAX_LAG, Math.min(w, h) - 3);
+            if (maxLag < PITCH_MIN_LAG) {
+                return -1;
+            }
+            // 列/行投影自相关按各自零滞后归一后取平均（矩形码两个方向点距相同）
+            double[] ac = new double[maxLag + 1];
+            int dirs = 0;
+            dirs += projectAutocorr(colP, maxLag, ac);
+            dirs += projectAutocorr(rowP, maxLag, ac);
+            if (dirs == 0) {
+                return -1;
+            }
+            // 峰值只取"局部峰"：自相关从 lag 1 起单调衰减的包络尾巴（宽点/
+            // 机械抖动点的 smooth 包络，lag 3 处可高于 comb 峰本身）不是周期峰，
+            // 计入峰值会把真实点距的 comb 峰压到门槛下（alu_jitter 实测 0.78 vs
+            // 尾巴 1.36 → 误返回 -1）
+            double peak = 0;
+            for (int lag = PITCH_MIN_LAG; lag <= maxLag; lag++) {
+                if (isLocalMax(ac, lag, maxLag) && ac[lag] > peak) {
+                    peak = ac[lag];
+                }
+            }
+            if (peak / dirs < PITCH_MIN_PROMINENCE) {
+                return -1;
+            }
+            double threshold = peak * PITCH_HARMONIC_RATIO;
+            for (int lag = PITCH_MIN_LAG; lag <= maxLag; lag++) {
+                if (ac[lag] >= threshold && isLocalMax(ac, lag, maxLag)) {
+                    return lag;
+                }
+            }
+            return -1;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /** lag 处是否局部峰（两侧邻居均不高于本点）；ac 仅 1..maxLag 有值 */
+    private static boolean isLocalMax(double[] ac, int lag, int maxLag) {
+        return ac[lag] >= ac[lag - 1] && (lag == maxLag || ac[lag] >= ac[lag + 1]);
+    }
+
+    /**
+     * 投影自相关（去均值），按零滞后归一后累加进 acc：
+     * acc[lag] += R(lag) / R(0)。返回 1（有起伏）/ 0（投影恒定，不参与）。
+     */
+    private static int projectAutocorr(int[] p, int maxLag, double[] acc) {
+        int n = p.length;
+        double mean = 0;
+        for (int v : p) {
+            mean += v;
+        }
+        mean /= n;
+        double[] d = new double[n];
+        for (int i = 0; i < n; i++) {
+            d[i] = p[i] - mean;
+        }
+        double r0 = 0;
+        for (double v : d) {
+            r0 += v * v;
+        }
+        if (r0 <= 0) {
+            return 0;
+        }
+        // 从 lag=1 起算：PITCH_MIN_LAG 处的局部峰判定需要左侧邻居——投影自相关
+        // 从 lag 1 起单调衰减（宽点的 smooth 包络），lag 3 只是衰减尾巴而非峰；
+        // 不填 ac[2] 会把尾巴误判成局部峰（全分辨率点距 14 被估成 3）
+        for (int lag = 1; lag <= maxLag; lag++) {
+            double s = 0;
+            for (int i = 0; i + lag < n; i++) {
+                s += d[i] * d[i + lag];
+            }
+            acc[lag] += s / r0;
+        }
+        return 1;
+    }
+
+    /**
+     * 平坦高对比底判定（点阵码链族优先级提示）：Otsu 高侧（背景）标准差小
+     * 且与低侧（码点）均值差大——"铝面干净均匀光照"形态。
+     * <p>
+     * 这类图的直方图均衡化只会把窄分布的喷砂颗粒噪声拉伸到全量程（全参数
+     * 扫描实证：合成 alu_clean 的 eq 变体 0 组合成功，唯一可解区是"原始灰度
+     * + 大窗 + 低 C"）；而光照不均的图（eq 的目标场景）背景 std 显著更大。
+     * 仅用于变体优先级排序，不据此跳过任何变体。
+     */
+    static boolean isFlatHighContrast(byte[] gray) {
+        if (gray == null || gray.length < 64 * 64) {
+            return false;
+        }
+        int otsu = otsuThreshold(gray);
+        long sum = 0, sumSq = 0;
+        int n = 0, dn = 0;
+        long dSum = 0;
+        for (byte b : gray) {
+            int v = b & 0xFF;
+            if (v > otsu) {
+                sum += v;
+                sumSq += (long) v * v;
+                n++;
+            } else if (v < otsu) {
+                dSum += v;
+                dn++;
+            }
+        }
+        // 背景须占多数、码点须占一定比例（纯平图/满幅暗图都不是点阵码）
+        if (n < gray.length / 4 || dn < gray.length / 50 || dn > gray.length / 2) {
+            return false;
+        }
+        double mean = (double) sum / n;
+        double std = Math.sqrt(Math.max(0, sumSq / (double) n - mean * mean));
+        double contrast = mean - (double) dSum / dn;
+        return std < 10 && contrast > 60;
+    }
+
     /**
      * 双线性任意倍率缩放：相册大点距图（点距>11px）归一化到甜蜜区用。
      * 相机路径的 cropAndScale 只支持整数倍放大；相册单次解码面对任意
@@ -308,10 +473,60 @@ final class ImagePreprocessor {
     }
 
     /**
-     * 直方图均衡化（DPM 增强）：
-     * 非线性重映射灰度分布，对金属反光、明暗渐变的刻印码增强效果
-     * 显著优于线性对比度拉伸（stretchContrast）。
+     * 平坦光照检测：8x8 宫格各自统计"确定背景"（Otsu+10 以上）像素的中位
+     * 灰度，极差 &lt; 15 视为均匀光照面。
+     * <p>
+     * 用途：均衡化（equalizeHistogram/CLAHE）会把均匀面上窄分布的噪声拉伸
+     * 到全量程——干净高对比面（alu_clean 型，喷砂噪声 ±8，背景恒 190）被洗
+     * 成脏图，离线全参数扫描实测 eq 变体 0 命中；scratched/uneven/faint/
+     * flash_dark 有真实光照梯度（宫格极差 21~54），均衡化才有效。管线据此
+     * 跳过 eq 前置变体，把预算让给原始灰度链。
+     * <p>
+     * 语料实测（生成图 corpus + 实拍）：clean=3~4 / scratched=21 / uneven=34 /
+     * faint=23 / jitter=21 / flash_dark=53~54 / dm.jpg=29，阈值 15 两侧余量足。
+     * 逐宫格只取背景像素：码点（<Otsu）不参与，宫格内无背景像素回退 Otsu
+     * （极差贡献 0，不会误判）。
      */
+    static boolean isFlatLighting(byte[] gray, int width, int height) {
+        try {
+            int otsu = otsuThreshold(gray);
+            int min = 255, max = 0;
+            for (int cy = 0; cy < 8; cy++) {
+                for (int cx = 0; cx < 8; cx++) {
+                    int y0 = cy * height / 8, y1 = (cy + 1) * height / 8;
+                    int x0 = cx * width / 8, x1 = (cx + 1) * width / 8;
+                    int[] hist = new int[256];
+                    int n = 0;
+                    for (int y = y0; y < y1; y += 2) {
+                        for (int x = x0; x < x1; x += 2) {
+                            int v = gray[y * width + x] & 0xFF;
+                            if (v > otsu + 10) {
+                                hist[v]++;
+                                n++;
+                            }
+                        }
+                    }
+                    int med = otsu;
+                    if (n > 0) {
+                        int acc = 0;
+                        for (int v = 0; v < 256; v++) {
+                            acc += hist[v];
+                            if (acc >= n / 2) {
+                                med = v;
+                                break;
+                            }
+                        }
+                    }
+                    if (med < min) min = med;
+                    if (med > max) max = med;
+                }
+            }
+            return max - min < 15;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     static void equalizeHistogram(byte[] gray) {
         int[] hist = new int[256];
         for (byte b : gray) {

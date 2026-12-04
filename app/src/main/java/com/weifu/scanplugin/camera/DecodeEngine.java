@@ -407,68 +407,18 @@ class DecodeEngine {
     }
 
     /**
-     * 粗估画面中点阵码的点距（像素）：
-     * 缩到宽 ≤480 → 自适应二值化 → 逐行统计黑游程长度，中位数 ≈ 点直径
-     * （击打圆点直径约为点距 0.8）→ /0.8 ≈ 点距。
-     * 无显著游程（虚焦/无码/纯噪）返回 -1。
+     * 粗估画面中点阵码的点距（像素）：委托 ImagePreprocessor.estimateDotPitch
+     * （黑像素列/行投影自相关周期，与点径/极性无关）。
+     * <p>
+     * 原实现为"游程中位数 / 0.8"：固定系数与点径无关地失准（锐利实心圆点点径
+     * ~0.6 倍点距 → 点距 14 被估成 9~11），且中位数取自未排序游程（随机跳动）；
+     * 真机相册日志同一张 alu_clean 图 pitch=9（pitchNorm 门 pitch>10 跳过 →
+     * 全灭 NONE）与 pitch=11（命中）并存——估计值卡在门槛两侧是"时好时坏"的
+     * 直接原因。新实现对合成全 preset / 降采样 / 模糊图均估准（PitchTest）。
+     * 无显著周期（虚焦/无码/纯噪）返回 -1。
      */
     private int estimatePitch(byte[] gray, int width, int height) {
-        try {
-            int factor = Math.max(1, width / 480);
-            int w = width / factor, h = height / factor;
-            if (w < 100 || h < 100) {
-                return -1;
-            }
-            byte[] img = ImagePreprocessor.downscale(gray, width, height, factor);
-            // Otsu 全局阈值而非 adaptiveThreshold：局部窗口与点径相当时会把
-            // 大点切碎（点径 12px ≈ 窗口 15px 的生成图/特写照），run 统计全乱
-            int otsu = ImagePreprocessor.otsuThreshold(img);
-            for (int i = 0; i < img.length; i++) {
-                img[i] = (img[i] & 0xFF) < otsu ? (byte) 0 : (byte) 255;
-            }
-            // 黑/白双通道 run 统计：点化 DM 的"点"在暗底图上是白色（闪存压痕
-            // 反光）——只统计黑 run 时暗底图估出的是点间隙（真机生成图 pitch=4，
-            // 实际 14px）。取两通道中位数更大的一侧，两种底色下都对应点径
-            java.util.ArrayList<Integer> blackRuns = new java.util.ArrayList<>();
-            java.util.ArrayList<Integer> whiteRuns = new java.util.ArrayList<>();
-            for (int y = 0; y < h; y += 2) {
-                int run = 0;
-                boolean black = (img[y * w] & 0xFF) == 0;
-                for (int x = 0; x < w; x++) {
-                    boolean b = (img[y * w + x] & 0xFF) == 0;
-                    if (b == black) {
-                        run++;
-                    } else {
-                        if (run >= 2 && run <= 60) {
-                            (black ? blackRuns : whiteRuns).add(run);
-                        }
-                        run = 1;
-                        black = b;
-                    }
-                }
-                if (run >= 2 && run <= 60) {
-                    (black ? blackRuns : whiteRuns).add(run);
-                }
-            }
-            int median = pickPitchMedian(blackRuns, whiteRuns);
-            if (median < 3) {
-                return -1;
-            }
-            return Math.round(median / 0.8f);
-        } catch (Exception e) {
-            return -1;
-        }
-    }
-
-    /**
-     * 点距中位数取舍：取黑/白 run 中位数更大的一侧。亮底暗点图黑 run=点径、
-     * 白 run=点间隙；暗底亮点图相反——更大的一侧总是点径（点直径 0.7~0.9
-     * 倍点距，远大于 0.1~0.3 倍的间隙）。
-     */
-    private static int pickPitchMedian(java.util.ArrayList<Integer> black, java.util.ArrayList<Integer> white) {
-        int mb = black.size() >= 20 ? black.get(black.size() / 2) : 0;
-        int mw = white.size() >= 20 ? white.get(white.size() / 2) : 0;
-        return Math.max(mb, mw);
+        return ImagePreprocessor.estimateDotPitch(gray, width, height);
     }
 
     /**
@@ -1707,12 +1657,21 @@ class DecodeEngine {
             small = ImagePreprocessor.downscale(gray, width, height, 2);
         }
 
+        // 平坦光照面跳过 eq 前置变体：均衡化把均匀面上窄分布的喷砂噪声拉伸
+        // 到全量程，干净高对比图被洗成脏图（离线全参数扫描：合成 alu_clean
+        // 的 eq 变体 0 命中、唯一可解区是原始灰度+大窗+低 C 链）。此类图
+        // 改跑原始灰度直解 + 保留预算给 5.5 点链；检测自身 ~0.2ms（一次
+        // Otsu + 64 宫格采样）可忽略
+        boolean flatLighting = ImagePreprocessor.isFlatLighting(small, dw, dh);
+
         // 1. 直方图均衡化（比线性对比度拉伸更适合非线性光照）
         byte[] enhanced = small.clone();
-        ImagePreprocessor.equalizeHistogram(enhanced);
-        Result r = tryDecode(new GrayscaleSource(enhanced, dw, dh), true);
-        if (r != null) {
-            if (collectList != null) collectList.add(r); else return r;
+        if (!flatLighting) {
+            ImagePreprocessor.equalizeHistogram(enhanced);
+            Result r1 = tryDecode(new GrayscaleSource(enhanced, dw, dh), true);
+            if (r1 != null) {
+                if (collectList != null) collectList.add(r1); else return r1;
+            }
         }
 
         // ===== 级联软时限穿透（miss 帧防拖死，wms-2.0 同款）=====
@@ -1722,29 +1681,42 @@ class DecodeEngine {
         // （collectList!=null，deadline=MAX_VALUE）不受影响
         // 1.5 CLAHE 分块自适应均衡化：金属面局部反光/阴影（一亮一暗分区）时
         // 全局均衡化会把亮区压白、暗区压黑，分块均衡化保留局部对比度；
-        // clipLimit 抑制喷砂噪声放大
+        // clipLimit 抑制喷砂噪声放大。平坦光照面跳过（噪声放大同 eq）
         if (collectList == null && android.os.SystemClock.elapsedRealtime() > deadline) {
             return null;
         }
-        byte[] cl = small.clone();
-        ImagePreprocessor.clahe(cl, dw, dh);
-        r = tryDecode(new GrayscaleSource(cl, dw, dh), true);
-        if (r != null) {
-            if (collectList != null) collectList.add(r); else return r;
+        Result r = null;
+        if (!flatLighting) {
+            byte[] cl = small.clone();
+            ImagePreprocessor.clahe(cl, dw, dh);
+            r = tryDecode(new GrayscaleSource(cl, dw, dh), true);
+            if (r != null) {
+                if (collectList != null) collectList.add(r); else return r;
+            }
+        } else {
+            // 原始灰度直解：平坦面上 eq 全系无效，原始灰度反而是 cpp/Java
+            // 定位器最友好的输入（真机 cpp1 直中实拍路径即此形态）
+            r = cppDecode(grayToBitmap(small, dw, dh), cppReaderGlobal);
+            if (r != null) {
+                if (collectList != null) collectList.add(r); else return r;
+            }
         }
 
-        // 2. 均衡化 + 锐化：模块边界增强
+        // 2. 均衡化 + 锐化：模块边界增强（平坦光照面跳过——enhanced 未均衡化）
         if (collectList == null && android.os.SystemClock.elapsedRealtime() > deadline) {
             return null;
         }
-        byte[] sharpened = enhanced.clone();
-        ImagePreprocessor.sharpen(sharpened, dw, dh);
-        r = tryDecode(new GrayscaleSource(sharpened, dw, dh), true);
-        if (r != null) {
-            if (collectList != null) collectList.add(r); else return r;
+        if (!flatLighting) {
+            byte[] sharpened = enhanced.clone();
+            ImagePreprocessor.sharpen(sharpened, dw, dh);
+            r = tryDecode(new GrayscaleSource(sharpened, dw, dh), true);
+            if (r != null) {
+                if (collectList != null) collectList.add(r); else return r;
+            }
         }
 
-        // 3. 自适应二值化 + 形态学开运算去噪
+        // 3. 自适应二值化 + 形态学开运算去噪。平坦面上对原始灰度二值化
+        // （enhanced 在该分支未经均衡化，等同 small）
         if (collectList == null && android.os.SystemClock.elapsedRealtime() > deadline) {
             return null;
         }
@@ -1963,11 +1935,21 @@ class DecodeEngine {
      * tryInvert 已开启）。低像素量时代价小，供主尺度与辅尺度探针复用。
      */
     private Result cppDotProbe(byte[] gray, int width, int height) {
+        Result r = cppDotProbe(gray, width, height, 4);
+        if (r == null) {
+            // C=4 未中时补低偏置 C=3：干净高对比面（alu_clean 型）唯一可解区
+            // （离线扫描实证），C++ 容错强，低 C 噪声误读风险低
+            r = cppDotProbe(gray, width, height, 3);
+        }
+        return r;
+    }
+
+    private Result cppDotProbe(byte[] gray, int width, int height, int c) {
         if (61 >= Math.min(width, height) - 2) {
             return null;
         }
         byte[] bin = gray.clone();
-        ImagePreprocessor.adaptiveThreshold(bin, width, height, 61, 4);
+        ImagePreprocessor.adaptiveThreshold(bin, width, height, 61, c);
         ImagePreprocessor.fillHoles(bin, width, height);
         ImagePreprocessor.denoise(bin, width, height);
         ImagePreprocessor.closeMorph(bin, width, height);
@@ -2008,21 +1990,24 @@ class DecodeEngine {
      */
     private Result decodeDotChainsParallel(byte[] gray, int width, int height) {
         if (dotDecodePool == null) {
-            dotDecodePool = java.util.concurrent.Executors.newFixedThreadPool(3, r -> {
+            dotDecodePool = java.util.concurrent.Executors.newFixedThreadPool(6, r -> {
                 Thread t = new Thread(r, "dot-decode");
                 t.setDaemon(true);
                 return t;
             });
         }
         // {win, C, eq, inv}：小窗口链覆盖高对比/常规打标（真机主力）。
-        // 曾按合成图标定加过 {91,10,eq} 大窗均衡化与 {21,5,inv} 反相小窗
-        // 变体——后发现离线工具 toGray 的 getRGB 对灰度 PNG 做 gamma 展开
-        // （暗部 45→117，avgDiff=70），全部"可解"结论建立在与真机 YUV 语义
-        // 脱节的污染数据上（Raster 直读原始像素后全灭，真机日志该层也零
-        // 命中），已撤。点阵码（含负片极性）主力命中层是前移的 dg
-        // （DotGridDecoder 网格直解）。链间竞速 + 多数派裁决防单链误读
+        // C=2/3 低偏置链：干净高对比面（alu_clean 型，点缘锐利、半影窄）
+        // 在 C=4/6 下点缘太薄、间隙弥合不足而 0 命中——离线全参数扫描实测
+        // 该类图唯一可解区是 win=61 + C≤3（C 小 → 半影并入 → 点变胖互相
+        // 搭接 → 定位器能锁），真机 C=4/6 由镜头模糊天然把点糊胖标定。
+        // C=2/3 链在脏图上易噪（纹理切成假前景），但链间竞速 + 严格过半
+        // 多数派裁决会拦掉单链误读，不影响既有 4 链输出语义。预算不足时
+        // 先到先得丢弃尾部低 C 链（decodeDotChain 内部 per-chain 时限）
         int[][] params = {{61, 4, 0, 0}, {61, 6, 0, 0},
-                {ImagePreprocessor.ADAPTIVE_WINDOW, 4, 0, 0}, {ImagePreprocessor.ADAPTIVE_WINDOW, 6, 0, 0}};
+                {ImagePreprocessor.ADAPTIVE_WINDOW, 4, 0, 0}, {ImagePreprocessor.ADAPTIVE_WINDOW, 6, 0, 0},
+                {61, 3, 0, 0}, {61, 2, 0, 0},
+                {ImagePreprocessor.ADAPTIVE_WINDOW, 3, 0, 0}, {ImagePreprocessor.ADAPTIVE_WINDOW, 2, 0, 0}};
         java.util.List<java.util.concurrent.Callable<Result>> tasks = new java.util.ArrayList<>();
         for (int[] wc : params) {
             final int win = wc[0];

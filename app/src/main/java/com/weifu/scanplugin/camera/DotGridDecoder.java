@@ -43,9 +43,13 @@ final class DotGridDecoder {
     private static final int MAX_CENTROIDS = 2000;
     /** 网格对比度门槛：低于此值视为无点阵结构 */
     private static final double MIN_CONTRAST = 0.15;
-    /** 符号尺寸范围（ECC200 方形） */
-    private static final int MIN_N = 10;
-    private static final int MAX_N = 26;
+    /**
+     * ECC200 方形规格：10~26 步进 2，其后 32~52 步进 4（更大规格超出点阵码
+     * 常态，不列）。原 MAX_N=26 硬上限对 32x32 及以上方形码候选为空集
+     */
+    private static final int[] VALID_SQUARES = {
+            10, 12, 14, 16, 18, 20, 22, 24, 26, 32, 36, 40, 44, 48, 52,
+    };
     /**
      * ECC200 矩形规格（行x列）。真机场景：铝面 clean DotPeen 码
      * P5317576|S26030016|V523690 为 12x26——方形-only 的网格直解对矩形码
@@ -77,10 +81,35 @@ final class DotGridDecoder {
         return null;
     }
 
+    /** 仅原尺寸单次尝试（离线诊断用：区分原尺寸与 /2 重试各自的卡点） */
+    static Result decodeNoRetry(byte[] gray, int width, int height) {
+        return decodeOnce(gray, width, height);
+    }
+
     /** 最近一次 decode 中质心数≥40 档的网格点距（dg 质心法比 run 统计
      *  的 estimatePitch 可靠——锈蚀背景上后者乱跳 8~74，前者逐帧稳定），
      *  供 DecodeEngine 平滑 pitchEst */
     static double lastGridPitch = -1;
+
+    /** 离线诊断开关：置真时 lastDebugMat 记录最后一次格心采样矩阵（生产不开） */
+    static boolean DEBUG_DUMP = false;
+    static String lastDebugMat = "-";
+
+    private static String dumpMatrix(int rows, int cols, float[][] lum, boolean brightDots,
+                                     int otsu, double score, double p, double[] colX, double[] rowY) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(String.format("score=%.3f p=%.2f otsu=%d gx=%.1f gy=%.1f colXstep=%.2f rowYstep=%.2f%n",
+                score, p, otsu, colX[0], rowY[0],
+                cols > 1 ? (colX[cols - 1] - colX[0]) / (cols - 1.0) : 0,
+                rows > 1 ? (rowY[rows - 1] - rowY[0]) / (rows - 1.0) : 0));
+        for (int my = 0; my < rows; my++) {
+            for (int mx = 0; mx < cols; mx++) {
+                sb.append(brightDots ? (lum[my][mx] >= otsu ? '#' : '.') : (lum[my][mx] < otsu ? '#' : '.'));
+            }
+            sb.append('\n');
+        }
+        return sb.toString();
+    }
 
     private static Result decodeOnce(byte[] gray, int width, int height) {
         if (width < 64 || height < 64 || gray.length != width * height) {
@@ -99,6 +128,11 @@ final class DotGridDecoder {
             // 重复质心不去重会把最近邻点距拉到 0 破坏中值，面积过滤
             // （med*0.15~4）天然挡掉低阈值引入的大片底连通域
             List<double[]> cents = new ArrayList<>();
+            // 主档（otsu）单独一份质心：多档合并被暗角/亮斑"泛滥"污染时回退用
+            List<double[]> mainCents = null;
+            // 合并带（多个圆点重叠连成的大连通域，如 L 定位边）：质心提取按面积
+            // 上限丢弃它们，但其 bbox 是码区边界的可靠来源（见下方 bandB）
+            List<int[]> bands = new ArrayList<>();
             boolean[] mask = new boolean[gray.length];
             int[] ths = brightDots
                     ? new int[]{otsu - 25, otsu - 12, otsu}
@@ -111,7 +145,10 @@ final class DotGridDecoder {
                     int v = gray[i] & 0xFF;
                     mask[i] = brightDots ? v >= t : v < t;
                 }
-                List<double[]> c = extractCentroids(mask, width, height);
+                List<double[]> c = extractCentroids(mask, width, height, bands);
+                if (t == otsu) {
+                    mainCents = c;
+                }
                 if (c != null) {
                     // 线性距离去重（门限 1.5px）：跨档同点质心距离 ~0.3px，
                     // 量化桶法在桶边界抖动漏去重（合成图实测点距中值塌缩到
@@ -133,6 +170,22 @@ final class DotGridDecoder {
                 continue;
             }
             double pitch = nnMedianPitch(cents);
+            // 泛滥守卫：外扩档（暗点极性 otsu+12/+25、亮点极性 otsu-12/-25）在
+            // 有明暗梯度的图上会把暗角/亮斑整片放行（合成 alu_uneven 实测主档
+            // 147 块、otsu+25 档 223 块 → 合并后点距 3.85，真值 14），噪声质心
+            // 占多数后点距中位数塌缩、候选全错。主档单独点距与合并点距偏差
+            // >25% 即判污染，弃合并集只用主档（弱反光点召回场景下主档点距与
+            // 合并点距一致——多出的点在网格上，不触发）
+            if (mainCents != null && mainCents.size() >= 40) {
+                double pm = nnMedianPitch(mainCents);
+                boolean mergedOutOfRange = pitch < 3.5 || pitch > 60;
+                if (pm >= 3.5 && pm <= 60
+                        && (mergedOutOfRange || Math.abs(pitch - pm) > 0.25 * pm)) {
+                    cents = mainCents;
+                    pitch = pm;
+                    diag.append("mainOnly ");
+                }
+            }
             if (pitch < 3.5 || pitch > 60) {
                 diag.append('p').append(brightDots ? 'B' : 'D')
                         .append("n").append(cents.size()).append("@").append(pitch).append("rng ");
@@ -166,30 +219,75 @@ final class DotGridDecoder {
             // （暗底帧低阈值档放行的背景噪质心散布全图且占多数时，2%/98%
             // 分位挡不住——n0 爆到 100+ 候选空集，真机 pBn111~650 无 NxN
             // 行实证）
-            double[] bounds = clusterBounds(cents, pitch, width, height);
-            double spanX = bounds[1] - bounds[0];
-            double spanY = bounds[3] - bounds[2];
-            double span = Math.max(spanX, spanY);
-            int n0 = (int) Math.round(span / pitch) + 1;
-            // 候选尺寸：方形（n0±2 偶数）+ 矩形（宽高比超阈值时追加 ECC200 矩形规格）
             List<int[]> dims = new ArrayList<>();
-            for (int n = Math.max(MIN_N, n0 - 2); n <= Math.min(MAX_N, n0 + 2); n++) {
-                if ((n & 1) == 0) {
-                    dims.add(new int[]{n, n});
+            List<double[]> dimBounds = new ArrayList<>();
+            // 三种码区边界，按可靠性依次派生候选（同规格先到先得，绑定其边界）：
+            // ① 聚簇 bbox（真机标定的主路径）② 合并带 bbox ③ 质心分位边界
+            double[] clusterB = clusterBounds(cents, pitch, width, height);
+            double[] pb = percentileBounds(cents);
+            double pSpanX = pb[1] - pb[0], pSpanY = pb[3] - pb[2];
+            double cSpanX = clusterB[1] - clusterB[0], cSpanY = clusterB[3] - clusterB[2];
+            // 分位边界密度门槛：散布全图的噪质心占多数时 2%/98% 分位挡不住
+            // （真机 pBn111~650 帧实证），质心数 ≥ 格数 1/4 才可用
+            double cells = (pSpanX / pitch + 1) * (pSpanY / pitch + 1);
+            boolean pbFallback = cents.size() >= cells / 4;
+            // 合并带：L 定位边的圆点相互重叠连成一条实带（点针走刀重叠的真实
+            // 特征，DotPeenGen 亦如此渲染），质心提取按面积上限整条丢弃 →
+            // 左列（x 最小）与底行（y 最大）的质心整体缺失，分位/聚簇边界向内
+            // 缩 1~2 个模块（合成图实测 279x266 vs 真码 304x304），真实规格掉出
+            // 匹配窗口。合并带 bbox 恰是码区外沿（带宽 = 点径）。仅取长度 ≥2 个
+            // 点距的带（单点面积异常不算）；密度达标时与分位边界取并集补齐
+            // 另两侧（单条带只覆盖左列或底行时）
+            double[] bandB = null;
+            double[] bandPseudo = null;
+            for (int[] b : bands) {
+                double bw = b[1] - b[0], bh = b[3] - b[2];
+                if (Math.max(bw, bh) >= 2 * pitch) {
+                    bandB = bandB == null
+                            ? new double[]{b[0], b[1], b[2], b[3]}
+                            : new double[]{Math.min(bandB[0], b[0]), Math.max(bandB[1], b[1]),
+                                    Math.min(bandB[2], b[2]), Math.max(bandB[3], b[3])};
+                }
+                // 角点伪质心（打破晶格拟合的整数模块平移简并）：L 臂带向质心
+                // 分位边界左下外侧延伸（列 0/底行质心被面积过滤丢弃的唯一来源），
+                // 且不是背景颗粒连成的失控大块（faint_T1 低阈值档实测 447x335
+                // 整幅块，角点 y=图像底边会把 gy 拉错 6 行）。左列+底行的 L 臂
+                // 并集 bbox 的左下内角 = (列 0, 底行) 点心：edge + 0.5p（点径
+                // 0.44~0.62p，折中取 0.5p 误差 ≤0.12p）。只取首个命中带（主档
+                // otsu 最先入列，最可靠）
+                if (bandPseudo == null
+                        && b[0] <= pb[0] - 0.3 * pitch && b[0] > pb[0] - 3 * pitch
+                        && b[3] >= pb[3] + 0.3 * pitch && b[3] < pb[3] + 3 * pitch
+                        && b[0] > 2 && b[3] < height - 3) {
+                    bandPseudo = new double[]{b[0] + 0.5 * pitch, b[3] - 0.5 * pitch};
                 }
             }
-            double aspect = spanX > spanY ? spanX / spanY : spanY / spanX;
-            if (aspect >= RECT_ASPECT_RATIO) {
-                int nRows0 = (int) Math.round(spanY / pitch) + 1;
-                int nCols0 = (int) Math.round(spanX / pitch) + 1;
-                for (int[] rect : VALID_RECT_DIMS) {
-                    if (Math.abs(rect[0] - nRows0) <= 1 && Math.abs(rect[1] - nCols0) <= 1) {
-                        dims.add(rect);
-                    }
-                }
+            collectDims(clusterB, pitch, dims, dimBounds);
+            if (bandB != null) {
+                collectDims(bandB, pitch, dims, dimBounds);
+                diag.append("band ");
             }
+            // 分位边界：碎簇回退。码点只有 ~50% 占空（数据区随机 + 顶/右 timing
+            // 行半占空），pitch 分桶的 8 连通簇在数据图案上随机断裂——合成
+            // alu_clean 图实测最大簇 bbox 仅 126x84（真码 336x140）→ n0=10 →
+            // 候选 10x10/12x12 全错；而 L 定位边呈分离圆点的图（实拍图）靠
+            // 37 个 finder 质心把整码连成一簇才能命中。两者可能同样被 filterDense
+            // 删掉的 timing 行/边缘孤立点侵蚀掉 1~2 个模块，但聚簇 bbox 的侵蚀
+            // 方向随机（取决于数据图案哪里断裂），多套边界取并集才能把真实规格
+            // 留进匹配窗口。排在最后：其边界被侵蚀，同规格时让位给更准的边界
+            if (pbFallback) {
+                collectDims(pb, pitch, dims, dimBounds);
+            }
+            diag.append('[').append(cents.size()).append("c cb=").append((int) cSpanX)
+                    .append('x').append((int) cSpanY).append(" pb=").append((int) pSpanX)
+                    .append('x').append((int) pSpanY).append(pbFallback ? " fbf" : "")
+                    .append(bandB != null ? " band=" + (int) (bandB[1] - bandB[0])
+                            + "x" + (int) (bandB[3] - bandB[2]) : "")
+                    .append("] ");
             Map<String, Integer> votes = new LinkedHashMap<>();
-            for (int[] dim : dims) {
+            for (int di = 0; di < dims.size(); di++) {
+                int[] dim = dims.get(di);
+                double[] bounds = dimBounds.get(di);
                 int rows = dim[0], cols = dim[1];
                 if ((rows - 1) * pitch > height * 1.2 || (cols - 1) * pitch > width * 1.2) {
                     continue;
@@ -258,32 +356,66 @@ final class DotGridDecoder {
                         .append('=').append(bestScore)
                         .append(colX != null ? "+ " : " ");
                 if (colX == null) {
+                    // 质心晶格拟合校正相位。mask 网格对比度在胖点（点径 ~0.8p）
+                    // 上是宽平台：±0.7p 内全高分，相位搜索锁在平台肩上——合成
+                    // alu_clean 8x32 实测真原点 (91,91) 处对比度 -0.55（谷底，
+                    // L 实带内格心踩不上独立码点）、肩位 (85,91) 反而 0.55 峰，
+                    // 采样矩阵整体错位半格/一格 → 内核零票（faint/jitter/uneven
+                    // 三张失败图的 lastDebugMat 全部如此）。质心是亚像素点心：
+                    // 对真晶格残差 <0.1p、错位半格 ≥0.4p，甄别度远高于 mask
+                    // 对比度。fitLattice 把格心拉回真晶格后再走常规精化链
+                    // 合并带角点伪质心参与拟合：L 臂带的左下内角 = (列 0, 底行)
+                    // 点心，只在真原点下与网格重合，打破整数模块平移简并
+                    // （faint_T1 实测无带时拟合偏移 +1 列，采样矩阵右移一格 →
+                    // 144/312 错）
+                    List<double[]> fitPts = cents;
+                    if (bandPseudo != null) {
+                        fitPts = new ArrayList<>(cents.size() + 1);
+                        fitPts.addAll(cents);
+                        fitPts.add(bandPseudo);
+                    }
+                    double[] fit = fitLattice(fitPts, bounds, pitch, rows, cols);
+                    if (fit != null) {
+                        bestGx = fit[0];
+                        bestGy = fit[1];
+                        bestP = fit[2];
+                    }
                     colX = refineCols(mask, width, height, bestGx, bestGy, bestP, cols);
                     rowY = refineRows(mask, width, height, colX, bestGy, bestP, rows, cols);
                 }
                 // 格心亮度采样（窗口 top-2 极值，保住 1~2px 小点信号且抗
                 // edgeHighlight 反光环单像素污染）
                 float[][] lum = sampleLum(gray, width, height, colX, rowY, bestP, brightDots);
-                // 阈值扫描（Otsu 邻域 + 格心亮度中值 + 矩阵自身 Otsu）
-                // × 极性 × 方向内核直解 + 双票互证：首票后不 break，继续扫
-                // 余档凑第二票——RS 纠错假成功是随机文本，跨阈值稳定重现概率
-                // 极低；真值会被多档共同读出（离线证据：阈值 135~168 全区间
-                // 可解）。某文本 ≥2 票即高置信出码；全档扫完仍单票 → 保守
-                // 输出（不低于原"首中即出"行为）但打 HIT1v 日志标记供真机
-                // 观察（若出现单票误读实证，把单票分支改 return null 即拦截）
+                if (DEBUG_DUMP) {
+                    lastDebugMat = dumpMatrix(rows, cols, lum, brightDots, otsu, bestScore, bestP, colX, rowY);
+                }
+                // mask 网格对比度合格说明晶格相位对了，但 faint 型浅打标在 Otsu
+                // 下点缘残缺（dot=130 vs base=200，对比 70 刚过半影门槛）：点径
+                // 视觉缩小 → 独立点亮度不足 → 全档阈值切不开 → 零票（faint_T1/T2
+                // 实证）。格心亮度窗口放大半径：分数半径 0.35→0.5 追加一遍
+                // top-2 采样，以本档矩阵 Otsu 重切——更大窗口把整个半影并进
+                // 极值采样，浅点亮度抬到背景之上
+                float[][] lumWide = sampleLum(gray, width, height, colX, rowY,
+                        bestP * LUM_WIDE_RATIO, brightDots);
+                int lumWideOtsu = lumMatrixOtsu(lumWide, rows, cols);
+                int midWide = cellMidThreshold(lumWide, rows * cols);
                 int mid = cellMidThreshold(lum, rows * cols);
                 int lumOtsu = lumMatrixOtsu(lum, rows, cols);
+                // {阈值, 是否宽窗}：宽窗档索引 ≥ base 档数
+                int nBase = 7;
                 int[] thresholds = {otsu - 20, otsu - 10, otsu, otsu + 10, otsu + 20,
-                        mid, lumOtsu};
+                        mid, lumOtsu, lumWideOtsu, midWide};
                 Decoder kernel = new Decoder();
-                for (int t : thresholds) {
+                for (int ti = 0; ti < thresholds.length; ti++) {
+                    int t = thresholds[ti];
                     if (t < 0 || t > 255) {
                         continue;
                     }
+                    float[][] src = ti >= nBase ? lumWide : lum;
                     boolean[][] mat = new boolean[rows][cols];
                     for (int my = 0; my < rows; my++) {
                         for (int mx = 0; mx < cols; mx++) {
-                            mat[my][mx] = brightDots ? lum[my][mx] >= t : lum[my][mx] < t;
+                            mat[my][mx] = brightDots ? src[my][mx] >= t : src[my][mx] < t;
                         }
                     }
                     tryKernelAllOrientations(mat, rows == cols, kernel, votes);
@@ -302,6 +434,58 @@ final class DotGridDecoder {
         }
         lastDiag = diag.toString();
         return null;
+    }
+
+    // ===== 候选尺寸 =====
+
+    /**
+     * 由码区边界派生候选尺寸：方形（n0±2 内的 ECC200 方形规格）+ 矩形
+     * （宽高比超阈值时追加规格匹配的 ECC200 矩形）。每个候选绑定该边界
+     * （网格相位搜索的起点），重复规格去重。
+     */
+    private static void collectDims(double[] b, double pitch,
+                                    List<int[]> dims, List<double[]> dimBounds) {
+        double spanX = b[1] - b[0];
+        double spanY = b[3] - b[2];
+        double span = Math.max(spanX, spanY);
+        int n0 = (int) Math.round(span / pitch) + 1;
+        for (int n : VALID_SQUARES) {
+            if (Math.abs(n - n0) <= sizeTolerance(n, 2)) {
+                addDim(dims, dimBounds, n, n, b);
+            }
+        }
+        double aspect = spanX > spanY ? spanX / spanY : spanY / spanX;
+        if (aspect >= RECT_ASPECT_RATIO) {
+            int nRows0 = (int) Math.round(spanY / pitch) + 1;
+            int nCols0 = (int) Math.round(spanX / pitch) + 1;
+            for (int[] rect : VALID_RECT_DIMS) {
+                if (Math.abs(rect[0] - nRows0) <= 1
+                        && Math.abs(rect[1] - nCols0) <= sizeTolerance(rect[1], 1)) {
+                    addDim(dims, dimBounds, rect[0], rect[1], b);
+                }
+            }
+        }
+    }
+
+    /**
+     * 规格匹配容差随规格放大：max(base, 1 + n/16)。固定容差对长码过紧——
+     * 点距估计偏差 2% 在 32 模块上累计 0.6 模块（合成图实测 448px/13.69 →
+     * nCols0=35，真值 32，±1 越界 → 候选缺失）；n≤26 时即原固定容差
+     * （方形 base=2 / 矩形列 base=1），行为不变
+     */
+    private static int sizeTolerance(int n, int base) {
+        return Math.max(base, 1 + n / 16);
+    }
+
+    private static void addDim(List<int[]> dims, List<double[]> dimBounds,
+                               int rows, int cols, double[] b) {
+        for (int[] d : dims) {
+            if (d[0] == rows && d[1] == cols) {
+                return;
+            }
+        }
+        dims.add(new int[]{rows, cols});
+        dimBounds.add(b);
     }
 
     // ===== 连通域质心 =====
@@ -347,6 +531,10 @@ final class DotGridDecoder {
     /**
      * 连通域质心提取：4 邻接 BFS，面积两轮过滤（绝对 [3,4000] +
      * 相对中位数 [0.15x, 4x]），数量超限返回 null（视为非点阵图）。
+     *
+     * @param bandsOut 输出：被面积上限丢弃的"合并带"（面积 > 4 倍中位、
+     *                 且 ≤ 图像 1/4——排除极性错误时整幅背景那种巨块）的 bbox
+     *                 {minX, maxX, minY, maxY}（像素下标）
      */
     // BFS 复用缓冲（仅解码线程访问——decode 全部调用点都在 scan-decode-thread，
     // 与 DecodeEngine 复用 Bitmap 同一模式）：每帧最多 6 档阈值 × 2 趟（含
@@ -355,7 +543,8 @@ final class DotGridDecoder {
     private static int[] bfsStack = new int[0];
     private static boolean[] bfsVisited = new boolean[0];
 
-    private static List<double[]> extractCentroids(boolean[] mask, int width, int height) {
+    private static List<double[]> extractCentroids(boolean[] mask, int width, int height,
+                                                   List<int[]> bandsOut) {
         int n = width * height;
         if (bfsStack.length < n) {
             bfsStack = new int[n];
@@ -365,12 +554,15 @@ final class DotGridDecoder {
         boolean[] visited = bfsVisited;
         java.util.Arrays.fill(visited, 0, n, false);
         List<double[]> all = new ArrayList<>();
+        // 超面积上限的大块（含合并带）：{minX, maxX, minY, maxY, cnt}，相对中位数出来后再筛
+        List<int[]> big = new ArrayList<>();
         for (int seed = 0; seed < n; seed++) {
             if (!mask[seed] || visited[seed]) {
                 continue;
             }
             long sumX = 0, sumY = 0;
             int cnt = 0, sp = 0;
+            int minX = Integer.MAX_VALUE, maxX = -1, minY = Integer.MAX_VALUE, maxY = -1;
             stack[sp++] = seed;
             visited[seed] = true;
             while (sp > 0) {
@@ -379,6 +571,10 @@ final class DotGridDecoder {
                 sumX += x;
                 sumY += y;
                 cnt++;
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
                 if (x > 0 && mask[p - 1] && !visited[p - 1]) {
                     visited[p - 1] = true;
                     stack[sp++] = p - 1;
@@ -396,8 +592,17 @@ final class DotGridDecoder {
                     stack[sp++] = p + width;
                 }
             }
-            if (cnt >= 3 && cnt <= 4000) {
-                all.add(new double[]{(double) sumX / cnt, (double) sumY / cnt, cnt});
+            if (cnt >= 3) {
+                if (cnt <= 4000) {
+                    all.add(new double[]{(double) sumX / cnt, (double) sumY / cnt, cnt});
+                }
+                // 面积可能超过 4 倍中位的块（中位数出来前先按保守下限粗收）：
+                // 4000/4=1000 对常规点是安全上限，但抖动大点的臂段连通域只有
+                // 200~550（jitter_T3 实测），粗收线必须降到 150 才能捕获；
+                // 细长形校验（下面）挡住普通大点误入
+                if (cnt > 150) {
+                    big.add(new int[]{minX, maxX, minY, maxY, cnt});
+                }
             }
         }
         if (all.isEmpty()) {
@@ -414,6 +619,25 @@ final class DotGridDecoder {
         for (double[] b : all) {
             if (b[2] >= med * 0.15 && b[2] <= med * 4) {
                 cents.add(new double[]{b[0], b[1]});
+            }
+        }
+        if (bandsOut != null) {
+            for (int[] b : big) {
+                if (b[4] > med * 4 && b[4] <= n / 4) {
+                    bandsOut.add(new int[]{b[0], b[1], b[2], b[3]});
+                }
+            }
+            // 抖动大点：单点面积超 4 倍中位（点径随机 0.85~1.15 倍 + 半影受
+            // 阈值波动影响，jitter_T3 实测 L 臂点面积是中位的 4~6 倍）被面积
+            // 过滤整条丢弃。粗收的大块里取细长形（长短边 ≥3 倍且短边 ≈ 点径
+            // 量级）作为臂带候选——背景颗粒连成的块两个方向都宽，不会命中
+            for (int[] b : big) {
+                int bw = b[1] - b[0], bh = b[3] - b[2];
+                int len = Math.max(bw, bh);
+                int wid = Math.min(bw, bh);
+                if (len >= 3 * wid && len >= 3) {
+                    bandsOut.add(new int[]{b[0], b[1], b[2], b[3]});
+                }
             }
         }
         if (cents.isEmpty() || cents.size() > MAX_CENTROIDS) {
@@ -548,6 +772,112 @@ final class DotGridDecoder {
     }
 
     // ===== 网格对齐 =====
+
+    /**
+     * 质心晶格最小二乘拟合：解 {gx, gy, p} 使质心到最近格心的残差平方和最小。
+     * 多起点（gx/gy 各 ±半点距 5 档）防局部极小；内点（残差 <0.45p 的质心）
+     * 数与 RMS 双门槛校验。返回 null = 无可信拟合（调用方保持原相位）。
+     */
+    private static double[] fitLattice(List<double[]> cents, double[] bounds,
+                                       double pitch, int rows, int cols) {
+        double bestRms = Double.MAX_VALUE;
+        double[] best = null;
+        int bestInl = 0;
+        for (int oy = -2; oy <= 2; oy++) {
+            for (int ox = -2; ox <= 2; ox++) {
+                double gx = bounds[0] + ox * pitch * 0.25;
+                double gy = bounds[2] + oy * pitch * 0.25;
+                double p = pitch;
+                int inl = 0;
+                double rms = Double.MAX_VALUE;
+                for (int it = 0; it < 3; it++) {
+                    // 分配：质心 → 最近格心（残差 0.45p 内）
+                    double sX = 0, sXc = 0, sC = 0, sCc = 0;
+                    double sY = 0, sYr = 0, sR = 0, sRr = 0;
+                    inl = 0;
+                    for (double[] c : cents) {
+                        int mx = (int) Math.round((c[0] - gx) / p);
+                        int my = (int) Math.round((c[1] - gy) / p);
+                        if (mx < 0 || mx >= cols || my < 0 || my >= rows) {
+                            continue;
+                        }
+                        double rx = c[0] - gx - mx * p;
+                        double ry = c[1] - gy - my * p;
+                        if (rx * rx + ry * ry > 0.2025 * p * p) {
+                            continue;
+                        }
+                        inl++;
+                        sX += c[0];
+                        sXc += c[0] * mx;
+                        sC += mx;
+                        sCc += (double) mx * mx;
+                        sY += c[1];
+                        sYr += c[1] * my;
+                        sR += my;
+                        sRr += (double) my * my;
+                    }
+                    if (inl < 8) {
+                        rms = Double.MAX_VALUE;
+                        break;
+                    }
+                    // 法方程解 gx + p·S_c/N = S_x/N …（x 轴含列号，y 轴含行号）
+                    double detX = (double) inl * sCc - sC * sC;
+                    double detY = (double) inl * sRr - sR * sR;
+                    if (Math.abs(detX) < 1e-9 || Math.abs(detY) < 1e-9) {
+                        rms = Double.MAX_VALUE;
+                        break;
+                    }
+                    double ngx = (sX * sCc - sXc * sC) / detX;
+                    double np = (inl * sXc - sC * sX) / detX;
+                    double ngy = (sY * sRr - sYr * sR) / detY;
+                    double npy = (inl * sYr - sR * sY) / detY;
+                    // 行/列步距应一致（矩形码两方向同点距），取均值互相约束
+                    p = Math.max(pitch * 0.85, Math.min(pitch * 1.15, (np + npy) / 2));
+                    gx = ngx;
+                    gy = ngy;
+                    // 收敛后算 RMS
+                    if (it == 2) {
+                        double ss = 0;
+                        for (double[] c : cents) {
+                            int mx = (int) Math.round((c[0] - gx) / p);
+                            int my = (int) Math.round((c[1] - gy) / p);
+                            if (mx < 0 || mx >= cols || my < 0 || my >= rows) {
+                                continue;
+                            }
+                            double rx = c[0] - gx - mx * p;
+                            double ry = c[1] - gy - my * p;
+                            double d2 = rx * rx + ry * ry;
+                            if (d2 <= 0.45 * 0.45 * p * p) {
+                                ss += d2;
+                            }
+                        }
+                        rms = Math.sqrt(ss / Math.max(1, inl));
+                    }
+                }
+                // 原点偏移整数倍点距的解与真解残差相同（简并），但会把边缘
+                // 若干列/行的质心映射出网格（faint_T3 实测偏移 +2p 时 inl
+                // 170→85）——真解内点数严格最多，以内点数优先、RMS 次之排序
+                if (best == null || inl > bestInl
+                        || (inl == bestInl && rms < bestRms)) {
+                    bestRms = rms;
+                    bestInl = inl;
+                    best = new double[]{gx, gy, p};
+                }
+            }
+        }
+        // 校验：内点至少覆盖较长边（8x32 → ≥32 点），RMS < 0.3p
+        if (DEBUG_DUMP) {
+            System.out.println("fitLattice rows=" + rows + " cols=" + cols
+                    + " bounds=[" + (int) bounds[0] + "," + (int) bounds[2] + "]"
+                    + " best=" + (best == null ? "null" : String.format("(%.1f,%.1f,p=%.2f)", best[0], best[1], best[2]))
+                    + " inl=" + bestInl + " rms=" + (bestRms == Double.MAX_VALUE ? "-" : String.format("%.2f", bestRms))
+                    + " gate inl>=" + Math.max(rows, cols) + " rms<" + String.format("%.2f", 0.3 * pitch));
+        }
+        if (best == null || bestInl < Math.max(rows, cols) || bestRms > 0.3 * pitch) {
+            return null;
+        }
+        return best;
+    }
 
     /**
      * 网格对比度：晶格格心 mask 命中率 − 半点距偏移处命中率。
@@ -705,6 +1035,9 @@ final class DotGridDecoder {
     }
 
     // ===== 格心采样与内核解码 =====
+
+    /** 浅打标补充档的格心采样窗放大比例（0.35→0.5，把半影并入极值窗） */
+    private static final double LUM_WIDE_RATIO = Math.sqrt(2);
 
     /**
      * 格心亮度采样：半径 p*0.35 的方形窗均值（≈点径 0.8p 的内切区域）。
