@@ -76,6 +76,24 @@ class DecodeEngine {
     private static final float AUTO_ZOOM_MAX = 3.0f;
     private static final long AUTO_ZOOM_COOLDOWN_MS = 1500;
 
+    // ===== 近距防呆（码凑太近时升 zoom 只会帮倒忙）=====
+    // dg 层最近一次码区跨度占 ROI 比例快照 + 快照时间（仅解码线程访问）。
+    // DotGridDecoder 按其输入图归一化，decodeDotGridLayer 按 crop 比率折算
+    // 回 ROI 尺度；zoom 决策在 dg 之前运行，读到的是上一 dg 帧的占比
+    private double dgSpanFrac = -1;
+    private long dgSpanAtMs = 0;
+    // 连续近距判定帧数（仅解码线程访问）
+    private int nearStreak = 0;
+    // 拦截日志节流：拦的是同一连续事件，逐帧刷日志无意义
+    private long lastZoomBlockLogMs = 0;
+    /** 近距门槛：码区跨度 ≥45% 视野（真机 12-04 13:06 失败帧 0.45~0.50，
+     *  成功帧 ~0.3 以下）却仍在报小点距 → 点距偏小是凑近散焦/糊点粘连
+     *  所致，不是码太远 */
+    private static final double NEAR_SPAN_FRAC = 0.45;
+    /** 跨度快照保鲜窗：小点距分支 dg 每帧一跑（该帧型间隔 ~1.5~2.5s），
+     *  超窗视为无信号 */
+    private static final long NEAR_SNAPSHOT_TTL_MS = 3500;
+
     // ===== QR 智能渐进变焦（微信式：持续未识别 → 逐级放大试扫远处小码）=====
     // 首次未识别时间：0=已重置（识别成功/用户手动缩放后重新计时）
     private long qrNoResultSinceMs = 0;
@@ -209,10 +227,42 @@ class DecodeEngine {
         } else {
             smallPitchStreak = 0;
         }
+        // 近距判定（快照 TTL 内且码区跨度达标；近距是慢变状态，隔帧偏差无害）
+        boolean near = now - dgSpanAtMs <= NEAR_SNAPSHOT_TTL_MS
+                && dgSpanFrac >= NEAR_SPAN_FRAC;
+        if (near) {
+            nearStreak++;
+        } else {
+            nearStreak = 0;
+        }
         if (now - lastZoomReqMs <= AUTO_ZOOM_COOLDOWN_MS) {
             return;
         }
         if (small && smallPitchStreak >= 2) {
+            if (near) {
+                // 近距防呆：pitchEst 小（3~7）但码区已占 ROI ≥45% → 点距
+                // 偏小是凑近导致的散焦/糊点粘连（真机 12-04 13:06 会话：
+                // 近距仍连发 zoom req 1.5→2.5，每跳 AF/AE 重收敛 ~1s 把
+                // 帧质拖垮，dg 网格重建持续 miss 到超时）。升档被拦 +
+                // 3s 节流日志；已在放大档且近距持续 3 帧（dg 每帧一跑）
+                // 无追踪命中 → 回 1.0 恢复全景视野与对焦景深（lastTrackMs
+                // 锚防打断确认中的 pending）
+                if (now - lastZoomBlockLogMs > 3000) {
+                    lastZoomBlockLogMs = now;
+                    ScanFileLog.log("zoom blocked (near spanFrac="
+                            + String.format("%.2f", dgSpanFrac) + ")");
+                }
+                if (nearStreak >= 3 && lastZoomRatio > 1.0f
+                        && now - lastTrackMs > 4000) {
+                    lastZoomRatio = 1.0f;
+                    lastZoomReqMs = now;
+                    lastTrackMs = now;
+                    ScanFileLog.log("zoom reset 1.0 (near spanFrac="
+                            + String.format("%.2f", dgSpanFrac) + ")");
+                    l.onZoomRequest(1.0f);
+                }
+                return;
+            }
             // 目标倍率 0.5 步进：pitchEst=4→2.5x、5→2.0x、7→1.5x。
             // 极小点距（≤5）下限提到 2.5：dg 层命中需要光学放大 + 软放大的
             // 组合点距（真机 flash_dark 15:52 会话：zoom 1.5→2.0 两步走各触发
@@ -427,9 +477,39 @@ class DecodeEngine {
     }
 
     /**
-     * 灰度中值（直方图累计取中值）：暗底/亮底判定用，比均值抗反光极值干扰。
+     * 可信 pending 判定（P1b）：确认表中存在任一非"短纯数字"文本的 pending
+     * 才视为可信——m1 链族在小点距帧上只产出 8 位纯数字乱码（真机 13:02
+     * 会话 pending 序列实证），乱码 pending 不应触发 main 每帧跑（~700ms/帧
+     * 全耗在只产乱码的层上）。判据与 isSuspiciousShortNumericDm 同源
+     * （≤8 位纯数字 = DotPeen 噪声帧系统性误读形态）
      */
-    private static int medianGray(byte[] img) {
+    private boolean hasPlausiblePending() {
+        for (String key : dmHitCounts.keySet()) {
+            if (key == null || key.isEmpty()) {
+                continue;
+            }
+            boolean shortNumeric = key.length() <= 8;
+            if (shortNumeric) {
+                boolean allDigit = true;
+                for (int i = 0; i < key.length(); i++) {
+                    char c = key.charAt(i);
+                    if (c < '0' || c > '9') {
+                        allDigit = false;
+                        break;
+                    }
+                }
+                if (allDigit) {
+                    continue; // 短纯数字乱码：不可信
+                }
+            }
+            return true; // 长文本/含字母/符号：可信
+        }
+        return false;
+    }
+
+    /**
+     * 灰度中值（直方图累计取中值）：暗底/亮底判定用，比均值抗反光极值干扰。
+     */    private static int medianGray(byte[] img) {
         int[] hist = new int[256];
         for (byte b : img) {
             hist[b & 0xFF]++;
@@ -610,6 +690,10 @@ class DecodeEngine {
 
         if (!dimsLogged) {
             dimsLogged = true;
+            // 会话边界：重置 dg 近距信号静态累积值（跨帧衰减语义下会跨会话
+            // 残留高 span，上一会话的近距标记会误拦本会话远码升档）
+            DotGridDecoder.lastSpanFrac = -1;
+            DotGridDecoder.spanFresh = false;
             String dims = "camera frame " + width + "x" + height + " dpm=" + dpmMode + " formats=" + formats;
             Log.i(TAG, dims);
             ScanFileLog.log(dims);
@@ -910,10 +994,6 @@ class DecodeEngine {
         // 场景 m2 单帧吃 5s+（6354ms 帧的构成），10 分钟零 confirmed 贡献
         // （命中全来自 u2/cppSm/dg）——全分辨率 dot chains 在点距 4~7px 的
         // 帧上参数族不工作，只留低频保底防漏
-        boolean m2Throttle = pitchEst >= 3 && pitchEst <= 7 && frameCounter % 3 != 0;
-        // 原 m2DarkThrottle（暗底帧 1/4 限流）已随 decodeYuv 头部的帧级 invert
-        // 退役：负片帧链前反相后链族恢复常规语义（m2 可命中），不再"纯浪费"；
-        // 耗时由 decodeGrayDpm 的 deadline 穿透（tCascade+700L）硬顶控制
         // P1 确认不饿死（真机 12-04 12:42:02 会话实证）：confirming 时不再
         // 停 main——点式 DM（flash_dark 型）快层 cpp1/g1/cppF/cppSm 全程
         // 读不出，pending 的第二击唯一来源就是产生它的 main 自己；停跑后
@@ -922,13 +1002,30 @@ class DecodeEngine {
         // m2Throttle 同步放行：限流为每 3 帧一次在 miss 帧 ~0.7s/帧节奏下
         // 第二击间隔 ~2.1s 会超出 TTL 2000ms 同样饿死；deadline 穿透硬顶
         // 单帧成本，乱码 pending 2s 过期自动止血，不再需要 confirming 跳层
-        if ((pitchEst < 0 || pitchEst <= 22) && (!m2Throttle || confirming)) {
+        // P1b 收紧（真机 12-04 13:02 会话实证）：放行条件从 confirming 收紧
+        // 为"存在可信 pending"——m1 在点距 4~7px 帧上只产出 8 位纯数字乱码
+        // （03272466/13721374/... 连环 pending），若乱码也触发每帧跑 main，
+        // ~700ms/帧全耗在只产乱码的层上；乱码 pending 走默认每 3 帧限流
+        boolean m2Throttle = pitchEst >= 3 && pitchEst <= 7 && frameCounter % 3 != 0;
+        boolean plausiblePending = hasPlausiblePending();
+        if ((pitchEst < 0 || pitchEst <= 22) && (!m2Throttle || plausiblePending)) {
             ScanFileLog.log("main=/" + factor + " " + workW + "x" + workH
                     + " roiPhase=" + (frameCounter % 3));
             result = decodeGrayDpm(workImg, workW, workH, true, frameCounter % 3,
                     null, tCascade + 700L);
             if (result != null) {
-                return confirmCameraResult(result, "m" + factor);
+                Result confirmed = confirmCameraResult(result, "m" + factor);
+                if (confirmed != null) {
+                    return confirmed;
+                }
+                // P1c 乱码命中不短路小点距分支（真机 13:02:56.9~58.4 实证：
+                // m1 连续乱码命中 → 每帧早退 → upscale+dg 整体跳过 1.5s+，
+                // 而 dg 是该场景唯一稳定命中层）。乱码 pending 照常入表
+                // （2s TTL 自清），帧内继续跑 dg；可信命中维持早退语义
+                if (!isSuspiciousShortNumericDm(result)) {
+                    return null;
+                }
+                // 乱码 → fall through 到小点距分支
             }
         } else {
             ScanFileLog.log("main=/" + factor + " skip pitchEst=" + pitchEst);
@@ -968,23 +1065,17 @@ class DecodeEngine {
             int upW = (int) up[1];
             int upH = (int) up[2];
             ScanFileLog.log("upscale x" + scale + " crop=" + ratio + " " + upW + "x" + upH);
-            // 链族+探针：帧级 invert 后负片帧链族已恢复常规语义（原"暗底跳过
-            // 省 400ms"策略随 invert 退役）；cppSm 每帧仍在跑兜底小码
-            result = decodeDotChainsParallel(upImg, upW, upH);
-            if (result == null
-                    && android.os.SystemClock.elapsedRealtime() - tCascade < 800L) {
-                result = cppDotProbe(upImg, upW, upH);
-            }
-            if (result != null) {
-                return confirmCameraResult(result, "u" + scale);
-            }
-            // DotPeen 点阵网格直解兜底（点式 L 定位边场景：zxing 定位器无法定位，
-            // 但网格采样直解内核可解——平板暗底点阵图实测根因）。
+            // dg 前置（真机 12-04 12:50~12:52 会话实证）：flash_dark 小点距帧
+            // 全部 5 次 confirmed 均来自 dg，而链族+探针在 1.15MP 放大图上
+            // 每帧吃 0.5~2s（cascade 1774/2890ms 的构成）且零命中——串在
+            // dg 之前把 dg 尝试频率压到 ~0.3~1fps，好帧到达被人为推迟。
+            // dg 离线实测仅 20~130ms，每帧先跑：命中即直出；miss 再由
+            // 隔帧的链族+探针兜底（时间预算不变，尝试频率翻倍）
             // 先放大图：小点距帧（4~8px）全分辨率点径仅 1~2px，质心提取丢
             // ~80%（真机 pBn45 vs 码 ~250 点）；×scale 放大图点径翻倍质心
             // 召回完整。放大图 miss 再跑原图保底（crop 比率收缩截碎码时兜底）
             Result dg = decodeDotGridLayer(upImg, upW, upH,
-                    (int) Math.round(pitchEst * scale), false);
+                    (int) Math.round(pitchEst * scale), false, ratio);
             // 原图保底限流为每 2 帧一次：小点距帧全分辨率点径 1~2px，质心
             // 召回 ~20%（pBn51 vs ~250 点）几乎必 miss，放大图 dg 已覆盖
             if (dg == null && frameCounter % 2 == 1) {
@@ -992,6 +1083,19 @@ class DecodeEngine {
             }
             if (dg != null) {
                 return confirmCameraResult(dg, "dg");
+            }
+            // 链族+探针（隔帧）：帧级 invert 后负片帧链族已恢复常规语义
+            // （原"暗底跳过省 400ms"策略随 invert 退役）；cppSm 每帧仍在跑
+            // 兜底小码。隔帧限流把省下的时间让给下一帧的 dg 尝试
+            if (frameCounter % 2 == 0) {
+                result = decodeDotChainsParallel(upImg, upW, upH);
+                if (result == null
+                        && android.os.SystemClock.elapsedRealtime() - tCascade < 800L) {
+                    result = cppDotProbe(upImg, upW, upH);
+                }
+                if (result != null) {
+                    return confirmCameraResult(result, "u" + scale);
+                }
             }
             // 小点距帧跑降采样管线是纯浪费，直接等下一帧
             return null;
@@ -1047,11 +1151,17 @@ class DecodeEngine {
      * 会抵消放大意图，恒直跑。
      */
     private Result decodeDotGridLayer(byte[] gray, int width, int height, int pitchEst) {
-        return decodeDotGridLayer(gray, width, height, pitchEst, true);
+        return decodeDotGridLayer(gray, width, height, pitchEst, true, 1.0);
     }
 
+    /**
+     * spanCorr：近距信号跨度折算系数。放大图 = crop(ratio)×scale，scale 同乘
+     * 码跨度与图宽相消，crop 把视野缩为 ratio → frac_roi = frac_up × ratio；
+     * 原图直跑传 1。DotGridDecoder 侧已按本图归一化，此处折回 ROI 尺度后
+     * 快照（带时间戳），供 handleAutoZoom 的近距防呆判定
+     */
     private Result decodeDotGridLayer(byte[] gray, int width, int height, int pitchEst,
-                                      boolean allowDownscale) {
+                                      boolean allowDownscale, double spanCorr) {
         // 点距感知降采样：pitch>22 且长边>800 时 /2（/2 后点距仍 >11 在搜索
         // 区间内且质心更快更稳）。原长边门槛 1600 在 ROI 帧（972~1134 长边）
         // 永不满足——大点距帧全分辨率跑完 miss 再触发 decode() 内部 /2 重试，
@@ -1062,6 +1172,13 @@ class DecodeEngine {
         int factor = (allowDownscale && pitchEst > 22 && Math.max(width, height) > 800) ? 2 : 1;
         byte[] img = factor == 1 ? gray : ImagePreprocessor.downscale(gray, width, height, factor);
         Result r = DotGridDecoder.decode(img, width / factor, height / factor);
+        // 近距信号快照：本帧 dg 产出 ≥40 质心段才保鲜（spanFresh），否则上一
+        // 快照自然过期（近距判定退回"不近"）；lastSpanFrac 为跨帧衰减累积值，
+        // 会话首帧由 decodeYuv 重置防跨会话残留
+        if (DotGridDecoder.spanFresh) {
+            dgSpanFrac = DotGridDecoder.lastSpanFrac * spanCorr;
+            dgSpanAtMs = android.os.SystemClock.elapsedRealtime();
+        }
         if (r != null) {
             ScanFileLog.log("dotGrid hit: " + r.getText());
         } else {

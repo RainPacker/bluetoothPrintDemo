@@ -70,6 +70,9 @@ final class DotGridDecoder {
     public static volatile String lastDiag = "-";
 
     static Result decode(byte[] gray, int width, int height) {
+        // 帧失效标记在 decode 入口统一置（decodeOnce 不重置，使原尺寸与 /2
+        // 重试两次尝试的质心段累积到同一帧语义下）
+        spanFresh = false;
         Result r = decodeOnce(gray, width, height);
         if (r != null) {
             return r;
@@ -90,6 +93,17 @@ final class DotGridDecoder {
      *  的 estimatePitch 可靠——锈蚀背景上后者乱跳 8~74，前者逐帧稳定），
      *  供 DecodeEngine 平滑 pitchEst */
     static double lastGridPitch = -1;
+
+    /** 最近一次 decode 的码区跨度占图比例（按本图 max(w,h) 归一化，对均匀
+     *  缩放不变；调用方按 crop 比率折算回 ROI 原图尺度）。近距防呆信号：
+     *  帧内多候选（pBn 噪声簇/pDn 真码带）取最大 + 跨帧 ×0.7 衰减累积——
+     *  "最后写入"语义下噪声簇(0.30~0.42)会逐帧覆盖真码带(1.00)致近距信号
+     *  闪烁（真机 12-04 13:26:00.924 zoom req 漏拦实证）；跨帧衰减保证
+     *  拉远后 ~3 帧自然回落。跨会话残留由 DecodeEngine 会话首帧重置 */
+    public static volatile double lastSpanFrac = -1;
+    /** 本帧（decode 调用）是否产出 ≥40 质心段：无段帧 lastSpanFrac 保持
+     *  上帧累积值，靠本标记失效（调用方不刷新快照时间戳，TTL 自然过期） */
+    static volatile boolean spanFresh = false;
 
     /** 离线诊断开关：置真时 lastDebugMat 记录最后一次格心采样矩阵（生产不开） */
     static boolean DEBUG_DUMP = false;
@@ -115,6 +129,8 @@ final class DotGridDecoder {
         if (width < 64 || height < 64 || gray.length != width * height) {
             return null;
         }
+        // 近距信号本帧失效由 decode 入口 spanFresh 承担；lastSpanFrac 保持
+        // 上帧累积值（跨帧 ×0.7 衰减见写入点），不在此清零
         int otsu = ImagePreprocessor.otsuThreshold(gray);
         StringBuilder diag = new StringBuilder("otsu=").append(otsu).append(' ');
         // 双极性：暗底亮点（闪存压痕）→ 高侧为点；亮底暗点 → 低侧为点。
@@ -284,6 +300,29 @@ final class DotGridDecoder {
                     .append(bandB != null ? " band=" + (int) (bandB[1] - bandB[0])
                             + "x" + (int) (bandB[3] - bandB[2]) : "")
                     .append("] ");
+            // 近距信号：码区最大跨度占本图比例。聚簇/合并带恒参与（真实 L 边
+            // 特征），分位跨度仅密度达标（fbf）时参与——被噪质心撑大的分位
+            // 边界会把"远端小码"误报成近距。本图归一化对 crop/×scale 均不变
+            double spanFrac = Math.max(cSpanX, cSpanY);
+            if (bandB != null) {
+                spanFrac = Math.max(spanFrac,
+                        Math.max(bandB[1] - bandB[0], bandB[3] - bandB[2]));
+            }
+            if (pbFallback) {
+                spanFrac = Math.max(spanFrac, Math.max(pSpanX, pSpanY));
+            }
+            spanFrac /= Math.max(width, height);
+            if (cents.size() >= 40) {
+                // 帧内多候选（pBn 噪声簇/pDn 真码带）取最大 + 跨帧 ×0.7 衰减：
+                // 真机 12-04 13:26 日志实证"最后写入"语义下噪声簇(0.30~0.42)
+                // 逐帧覆盖真码带(1.00)，近距信号闪烁 → zoom req 漏拦（blocked 后
+                // 0.7s 即 req 2.5）；衰减后拉远 ~3 帧自然回落，拉远前近距判定
+                // 在噪声帧间隙保持粘滞
+                lastSpanFrac = Math.max(spanFrac, lastSpanFrac * 0.7);
+                spanFresh = true;
+            }
+            diag.append("near=")
+                    .append(String.format("%.2f", spanFrac)).append(' ');
             Map<String, Integer> votes = new LinkedHashMap<>();
             for (int di = 0; di < dims.size(); di++) {
                 int[] dim = dims.get(di);
