@@ -252,12 +252,17 @@ class DecodeEngine {
     }
 
     /**
-     * 暗底自动补光（仅 DPM 模式）：持续 ≥1.2s 暗底（ROI 中值 <128，直方图
+     * 暗底自动补光（仅 DPM 模式）：持续 ≥0.6s 暗底（ROI 中值 <128，直方图
      * O(N)）→ 请求开灯。黑环氧压痕（flash_dark 型）弱反光点在无补光 +
      * DPM 金属高光负曝光补偿（bind 时 torch off 设 -3EV）下被压到阈值下
      * （真机质心召回仅 20~30%），开灯后点反光进入传感器动态范围、AF 获得
      * 对比度。每会话触发一次即止；确认中（dmHitCounts 非空）不打断凑帧；
-     * 用户手动操作过补光后由 Activity 侧拦截不再干预
+     * 用户手动操作过补光后由 Activity 侧拦截不再干预。
+     * <p>
+     * 判定窗 1.2s→0.6s（真机 12-04 12:42:02 会话实证）：开灯前那 1.5s
+     * （1.2s 判定 + 1 帧）全层 miss 是纯等待——flash_dark 黑底场景几乎
+     * 必然需要灯，0.6s 已能滤掉手掠过镜头类瞬时遮挡（单帧 30ms，需连续
+     * 20+ 帧暗才误触发），提前约 0.6s 出码
      */
     private void handleAutoTorch(boolean dark, long now) {
         if (!dark) {
@@ -269,7 +274,7 @@ class DecodeEngine {
         }
         if (darkSinceMs == 0) {
             darkSinceMs = now;
-        } else if (now - darkSinceMs >= 1200) {
+        } else if (now - darkSinceMs >= 600) {
             autoTorchDone = true;
             LightRequestListener l = lightListener;
             if (l != null) {
@@ -909,7 +914,15 @@ class DecodeEngine {
         // 原 m2DarkThrottle（暗底帧 1/4 限流）已随 decodeYuv 头部的帧级 invert
         // 退役：负片帧链前反相后链族恢复常规语义（m2 可命中），不再"纯浪费"；
         // 耗时由 decodeGrayDpm 的 deadline 穿透（tCascade+700L）硬顶控制
-        if (!confirming && (pitchEst < 0 || pitchEst <= 22) && !m2Throttle) {
+        // P1 确认不饿死（真机 12-04 12:42:02 会话实证）：confirming 时不再
+        // 停 main——点式 DM（flash_dark 型）快层 cpp1/g1/cppF/cppSm 全程
+        // 读不出，pending 的第二击唯一来源就是产生它的 main 自己；停跑后
+        // 正确 pending 2s 内无第二击被 TTL 丢弃（该会话 m1 开灯 0.5s 即命中
+        // 正确文本，却被 skip 饿死 expired，拖到 13.2s 才靠 cpp1 兜中）。
+        // m2Throttle 同步放行：限流为每 3 帧一次在 miss 帧 ~0.7s/帧节奏下
+        // 第二击间隔 ~2.1s 会超出 TTL 2000ms 同样饿死；deadline 穿透硬顶
+        // 单帧成本，乱码 pending 2s 过期自动止血，不再需要 confirming 跳层
+        if ((pitchEst < 0 || pitchEst <= 22) && (!m2Throttle || confirming)) {
             ScanFileLog.log("main=/" + factor + " " + workW + "x" + workH
                     + " roiPhase=" + (frameCounter % 3));
             result = decodeGrayDpm(workImg, workW, workH, true, frameCounter % 3,
@@ -918,8 +931,7 @@ class DecodeEngine {
                 return confirmCameraResult(result, "m" + factor);
             }
         } else {
-            ScanFileLog.log("main=/" + factor + " skip confirming=" + confirming
-                    + " pitchEst=" + pitchEst);
+            ScanFileLog.log("main=/" + factor + " skip pitchEst=" + pitchEst);
         }
 
         if (pitchEst > 0 && pitchEst <= 11) {
