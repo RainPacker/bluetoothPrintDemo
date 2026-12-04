@@ -158,6 +158,50 @@ final class ImagePreprocessor {
     }
 
     /**
+     * 中心裁剪 + 双线性放大（cropAndScale 的小点距分支升级版，wms-2.0 同款）。
+     * 最近邻整数放大会把 1~2px 压痕圆点碎裂成块斑（质心提取丢点、DotGridDecoder
+     * 网格对比度被污染）；双线性在整数倍下平滑点形，点径翻倍后质心召回完整。
+     * 像素预算约束由调用方保证（输出 ≤1.2MP）。
+     *
+     * @return {bytes, width, height}
+     */
+    static Object[] cropAndScaleBilinear(byte[] gray, int width, int height,
+                                         float ratioX, float ratioY, int scale) {
+        if (scale <= 1) {
+            // 无放大：纯中心裁剪，最近邻与双线性等价（1:1 映射）
+            return cropAndScale(gray, width, height, ratioX, ratioY, 1);
+        }
+        int cropW = Math.max(1, (int) (width * ratioX));
+        int cropH = Math.max(1, (int) (height * ratioY));
+        int offX = (width - cropW) / 2;
+        int offY = (height - cropH) / 2;
+        int outW = cropW * scale;
+        int outH = cropH * scale;
+        byte[] out = new byte[outW * outH];
+        for (int y = 0; y < outH; y++) {
+            // 采样中心对齐（与 bilinearScale 同核）：(y+0.5)/scale - 0.5
+            float sy = (y + 0.5f) / scale - 0.5f;
+            int y0 = (int) Math.floor(sy);
+            float fy = sy - y0;
+            int y1 = Math.min(cropH - 1, y0 + 1);
+            y0 = Math.max(0, y0);
+            for (int x = 0; x < outW; x++) {
+                float sx = (x + 0.5f) / scale - 0.5f;
+                int x0 = (int) Math.floor(sx);
+                float fx = sx - x0;
+                int x1 = Math.min(cropW - 1, x0 + 1);
+                x0 = Math.max(0, x0);
+                float p = (gray[(offY + y0) * width + offX + x0] & 0xFF) * (1 - fx) * (1 - fy)
+                        + (gray[(offY + y0) * width + offX + x1] & 0xFF) * fx * (1 - fy)
+                        + (gray[(offY + y1) * width + offX + x0] & 0xFF) * (1 - fx) * fy
+                        + (gray[(offY + y1) * width + offX + x1] & 0xFF) * fx * fy;
+                out[y * outW + x] = (byte) Math.round(p);
+            }
+        }
+        return new Object[]{out, outW, outH};
+    }
+
+    /**
      * Otsu 全局阈值（类间方差最大化）：点距估计专用。
      * adaptiveThreshold 的局部窗口在"点径≈窗口"时会切断大点（点中心局部
      * 均值被拉低反而不黑），run 统计失真——全局阈值保持点结构完整

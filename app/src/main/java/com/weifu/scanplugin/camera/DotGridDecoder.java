@@ -261,10 +261,16 @@ final class DotGridDecoder {
                     colX = refineCols(mask, width, height, bestGx, bestGy, bestP, cols);
                     rowY = refineRows(mask, width, height, colX, bestGy, bestP, rows, cols);
                 }
-                // 格心亮度采样（窗口极值，保住 1~2px 小点信号）
+                // 格心亮度采样（窗口 top-2 极值，保住 1~2px 小点信号且抗
+                // edgeHighlight 反光环单像素污染）
                 float[][] lum = sampleLum(gray, width, height, colX, rowY, bestP, brightDots);
                 // 阈值扫描（Otsu 邻域 + 格心亮度中值 + 矩阵自身 Otsu）
-                // × 极性 × 方向内核直解
+                // × 极性 × 方向内核直解 + 双票互证：首票后不 break，继续扫
+                // 余档凑第二票——RS 纠错假成功是随机文本，跨阈值稳定重现概率
+                // 极低；真值会被多档共同读出（离线证据：阈值 135~168 全区间
+                // 可解）。某文本 ≥2 票即高置信出码；全档扫完仍单票 → 保守
+                // 输出（不低于原"首中即出"行为）但打 HIT1v 日志标记供真机
+                // 观察（若出现单票误读实证，把单票分支改 return null 即拦截）
                 int mid = cellMidThreshold(lum, rows * cols);
                 int lumOtsu = lumMatrixOtsu(lum, rows, cols);
                 int[] thresholds = {otsu - 20, otsu - 10, otsu, otsu + 10, otsu + 20,
@@ -281,17 +287,17 @@ final class DotGridDecoder {
                         }
                     }
                     tryKernelAllOrientations(mat, rows == cols, kernel, votes);
-                    if (!votes.isEmpty()) {
-                        break;
+                    for (int c : votes.values()) {
+                        if (c >= 2) {
+                            lastDiag = diag.append("HIT2v").toString();
+                            return buildVotedResult(votes);
+                        }
                     }
                 }
                 if (!votes.isEmpty()) {
-                    break;
+                    lastDiag = diag.append("HIT1v").toString();
+                    return buildVotedResult(votes);
                 }
-            }
-            if (!votes.isEmpty()) {
-                lastDiag = diag.append("HIT").toString();
-                return buildVotedResult(votes);
             }
         }
         lastDiag = diag.toString();
@@ -715,9 +721,12 @@ final class DotGridDecoder {
                 int cy = (int) Math.round(rowY[my]);
                 // 点径 1~2px 的码点在 (2r+1)^2 均值窗口里只占 ~4/25，信号被
                 // 稀释 6 倍（暗点 v80 底 v130 → 均值 122，阈值全档切不开，
-                // 真机网格达标后内核零 votes 的根因）——改取窗口极值：
-                // 亮点码取最亮、暗点码取最暗，保住码点信号
-                int best = brightDots ? -1 : 256;
+                // 真机网格达标后内核零 votes 的根因）——取窗口内最亮/最暗 2 像素
+                // 的均值（top-2）：保住小点信号的同时，单像素的 edgeHighlight
+                // 反光环污染（flash_dark 压痕受光侧凸起环微亮）被第二极值摊薄，
+                // 比单极值抗噪
+                int best1 = brightDots ? -1 : 256;
+                int best2 = brightDots ? -1 : 256;
                 for (int dy = -r; dy <= r; dy++) {
                     int y = cy + dy;
                     if (y < 0 || y >= height) {
@@ -729,12 +738,24 @@ final class DotGridDecoder {
                             continue;
                         }
                         int v = gray[y * width + x] & 0xFF;
-                        if (brightDots ? v > best : v < best) {
-                            best = v;
+                        if (brightDots ? v > best1 : v < best1) {
+                            best2 = best1;
+                            best1 = v;
+                        } else if (brightDots ? v > best2 : v < best2) {
+                            best2 = v;
                         }
                     }
                 }
-                lum[my][mx] = (best >= 0 && best <= 255) ? best : 128;
+                // 哨兵回退：窗口空（越界）取 128；窗口单像素（1px 窗）取单极值
+                int sample;
+                if (brightDots) {
+                    sample = best1 < 0 ? 128
+                            : (best2 < 0 ? best1 : (best1 + best2) / 2);
+                } else {
+                    sample = best1 > 255 ? 128
+                            : (best2 > 255 ? best1 : (best1 + best2) / 2);
+                }
+                lum[my][mx] = sample;
             }
         }
         return lum;

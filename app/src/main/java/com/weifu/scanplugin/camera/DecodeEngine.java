@@ -638,6 +638,21 @@ class DecodeEngine {
             }
         }
 
+        // ===== 负片帧级预判（flash_dark 型 DPM 码专项，wms-2.0 同款）=====
+        // 暗底亮点码（闪存黑环氧压痕反光）：adaptive 链族"暗=前景"+fillHoles
+        // "白=背景"语义会把黑底误当码点间隙，链后反相救不回（结构已破坏）——
+        // 相册路径 pitchNorm 档的 medianGray<128 → invert 已实证有效，相机路径
+        // 补齐同款：帧级链前反相，让 cpp 定位器/链族/形态学全部按常规"亮底暗点"
+        // 语义工作（v2.0 原 m2DarkThrottle"纯浪费限流"策略随之退役——链族
+        // 恢复可命中，耗时由 decodeGrayDpm 的 deadline 穿透控制）。
+        // 无退化层：cpp1/g1/cppF tryInvert 已开、dg 双极性内建、estimatePitch
+        // 黑白双通道 run 统计、DotGridDecoder otsu 多档质心双极性——反相后各层照常
+        boolean dark = dpmMode && medianGray(gray) < 128;
+        if (dark) {
+            ImagePreprocessor.invert(gray);
+            ScanFileLog.log("negFilm inverted");
+        }
+
         if (!dimsLogged) {
             dimsLogged = true;
             String dims = "camera frame " + width + "x" + height + " dpm=" + dpmMode + " formats=" + formats;
@@ -782,7 +797,7 @@ class DecodeEngine {
         int factor = Math.max(width, height) > (dpmMode ? 700 : 1000) ? 2 : 1;
         byte[] small = ImagePreprocessor.downscale(gray, width, height, factor);
         long t3 = android.os.SystemClock.elapsedRealtime();
-        result = decodeCascade(gray, width, height, small, width / factor, height / factor, factor);
+        result = decodeCascade(gray, width, height, small, width / factor, height / factor, factor, dark);
         String cascadeLog = "cascade " + (android.os.SystemClock.elapsedRealtime() - t3) + "ms hit=" + (result != null);
         Log.d(TAG, cascadeLog);
         ScanFileLog.log(cascadeLog);
@@ -800,7 +815,8 @@ class DecodeEngine {
      * 3.2 辅尺度 {3,4,5,6,8,10} 逐帧轮转，只跑并行命中链 + C++ 兜底
      *     （高倍降采样像素量小，代价几十 ms；多帧累积覆盖全尺度带）
      */
-    private Result decodeCascade(byte[] gray, int width, int height, byte[] small, int sw, int sh, int factor) {
+    private Result decodeCascade(byte[] gray, int width, int height, byte[] small, int sw, int sh, int factor,
+                                 boolean dark) {
         Result result;
         frameCounter++;
         // 级联软时限：miss 帧各层累计可达 1~3s（真机 12:59 会话实证），
@@ -834,9 +850,10 @@ class DecodeEngine {
         // 点阵码获得稳定 Java 命中层；QR/普通码由 cpp1 首帧直出短路，
         // 不会白跑 dg（dpmMode 限定）
         int pitchEst = dpmMode ? estimatePitch(gray, width, height) : -1;
-        // 暗底判定（直方图中值 O(N)，~2ms）：统一驱动三处——自动补光判定、
-        // m2 暗底限流、小点距分支链族/探针跳过
-        boolean dark = dpmMode && medianGray(gray) < 128;
+        // 暗底判定（invert 前的物理中值，decodeYuv 头部计算并传入——本帧已被
+        // 链前反相成常规极性，不能在反相图上重新判定）：驱动自动补光。
+        // 原 m2DarkThrottle / 小点距分支链族跳过已随帧级 invert 退役（链族恢复
+        // "亮底暗点"语义可命中，耗时由 decodeGrayDpm deadline 穿透控制）
         if (dpmMode) {
             handleAutoTorch(dark, android.os.SystemClock.elapsedRealtime());
             pushPitch(pitchEst);
@@ -939,12 +956,10 @@ class DecodeEngine {
         // （命中全来自 u2/cppSm/dg）——全分辨率 dot chains 在点距 4~7px 的
         // 帧上参数族不工作，只留低频保底防漏
         boolean m2Throttle = pitchEst >= 3 && pitchEst <= 7 && frameCounter % 3 != 0;
-        // 暗底帧（负片极性场景，如 flash_dark 黑环氧压痕亮点码）m2 限流为每 4 帧
-        // 一次：adaptive"暗=前景"+fillHoles"白=背景"语义对负片系统性失效（10
-        // 分钟 flash_dark 会话 m2 零 confirmed，命中全来自 dg/cppSm），每帧 ~0.6s
-        // 全跑是纯浪费；留 1/4 低频保底防暗光正片码漏扫（dark 复用级联头部判定）
-        boolean m2DarkThrottle = dark && frameCounter % 4 != 0;
-        if (!confirming && (pitchEst < 0 || pitchEst <= 22) && !m2Throttle && !m2DarkThrottle) {
+        // 原 m2DarkThrottle（暗底帧 1/4 限流）已随 decodeYuv 头部的帧级 invert
+        // 退役：负片帧链前反相后链族恢复常规语义（m2 可命中），不再"纯浪费"；
+        // 耗时由 decodeGrayDpm 的 deadline 穿透（tCascade+700L）硬顶控制
+        if (!confirming && (pitchEst < 0 || pitchEst <= 22) && !m2Throttle) {
             ScanFileLog.log("main=/" + factor + " " + workW + "x" + workH
                     + " roiPhase=" + (frameCounter % 3));
             result = decodeGrayDpm(workImg, workW, workH, true, frameCounter % 3,
@@ -984,21 +999,19 @@ class DecodeEngine {
                 cw = Math.round(width * ratio);
                 ch = Math.round(height * ratio);
             }
-            Object[] up = ImagePreprocessor.cropAndScale(gray, width, height, ratio, ratio, scale);
+            // 双线性放大（原最近邻整数放大把 1~2px 压痕点碎裂成块斑，质心提取
+            // 丢点——DotGridDecoder 贴近拍召回塌缩的构成因素之一）
+            Object[] up = ImagePreprocessor.cropAndScaleBilinear(gray, width, height, ratio, ratio, scale);
             byte[] upImg = (byte[]) up[0];
             int upW = (int) up[1];
             int upH = (int) up[2];
             ScanFileLog.log("upscale x" + scale + " crop=" + ratio + " " + upW + "x" + upH);
-            // 暗底帧跳过链族+探针（负片极性实证零贡献，省 ~400ms/帧直奔
-            // dg 放大图）；每 4 帧保底一次防暗光正片小码漏扫（cppSm 每帧
-            // 仍在跑，普通小码不受影响）
-            result = null;
-            if (!dark || frameCounter % 4 == 0) {
-                result = decodeDotChainsParallel(upImg, upW, upH);
-                if (result == null
-                        && android.os.SystemClock.elapsedRealtime() - tCascade < 800L) {
-                    result = cppDotProbe(upImg, upW, upH);
-                }
+            // 链族+探针：帧级 invert 后负片帧链族已恢复常规语义（原"暗底跳过
+            // 省 400ms"策略随 invert 退役）；cppSm 每帧仍在跑兜底小码
+            result = decodeDotChainsParallel(upImg, upW, upH);
+            if (result == null
+                    && android.os.SystemClock.elapsedRealtime() - tCascade < 800L) {
+                result = cppDotProbe(upImg, upW, upH);
             }
             if (result != null) {
                 return confirmCameraResult(result, "u" + scale);
@@ -1702,9 +1715,17 @@ class DecodeEngine {
             if (collectList != null) collectList.add(r); else return r;
         }
 
+        // ===== 级联软时限穿透（miss 帧防拖死，wms-2.0 同款）=====
+        // deadline 此前只在收尾变体块/ROI 放大档检查——1~5 步变体在检查点之前
+        // 串行执行（形态学单级数百 ms），负片 miss 帧照常吃满数秒。相机帧
+        // （collectList==null）各变体间超时即弃，下帧轮转补位；相册单次解码
+        // （collectList!=null，deadline=MAX_VALUE）不受影响
         // 1.5 CLAHE 分块自适应均衡化：金属面局部反光/阴影（一亮一暗分区）时
         // 全局均衡化会把亮区压白、暗区压黑，分块均衡化保留局部对比度；
         // clipLimit 抑制喷砂噪声放大
+        if (collectList == null && android.os.SystemClock.elapsedRealtime() > deadline) {
+            return null;
+        }
         byte[] cl = small.clone();
         ImagePreprocessor.clahe(cl, dw, dh);
         r = tryDecode(new GrayscaleSource(cl, dw, dh), true);
@@ -1713,6 +1734,9 @@ class DecodeEngine {
         }
 
         // 2. 均衡化 + 锐化：模块边界增强
+        if (collectList == null && android.os.SystemClock.elapsedRealtime() > deadline) {
+            return null;
+        }
         byte[] sharpened = enhanced.clone();
         ImagePreprocessor.sharpen(sharpened, dw, dh);
         r = tryDecode(new GrayscaleSource(sharpened, dw, dh), true);
@@ -1721,6 +1745,9 @@ class DecodeEngine {
         }
 
         // 3. 自适应二值化 + 形态学开运算去噪
+        if (collectList == null && android.os.SystemClock.elapsedRealtime() > deadline) {
+            return null;
+        }
         byte[] bin = enhanced.clone();
         ImagePreprocessor.adaptiveThreshold(bin, dw, dh);
         ImagePreprocessor.denoise(bin, dw, dh);
@@ -1740,6 +1767,9 @@ class DecodeEngine {
         // 5. 旋转重试（去噪二值图 3 方向）：仅二值图旋转——
         // 锐化灰度图的 3 次旋转解码（真机实测每帧 ~250ms）对识别率贡献极小，
         // zxing-cpp 层 tryRotate 已覆盖旋转场景
+        if (collectList == null && android.os.SystemClock.elapsedRealtime() > deadline) {
+            return null; // 跳过 4/5 步的低收益变体（cpp tryRotate/tryInvert 已覆盖）
+        }
         int[] degreesArr = {90, 180, 270};
         for (int deg : degreesArr) {
             byte[] rotatedBin = ImagePreprocessor.rotate(bin, dw, dh, deg);
