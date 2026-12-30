@@ -2,6 +2,8 @@ package com.weifu.app.ui.custom;
 
 import android.animation.ValueAnimator;
 import android.content.Context;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.LayerDrawable;
 import android.util.AttributeSet;
@@ -13,9 +15,9 @@ import com.weifu.app.R;
 
 /**
  * "刷油漆" logo 加载动画（开屏/主屏统一加载指示）：
- * 三层叠加——底漆（logo 黑色剪影）+ 湿漆层（灰白半透明，恒铺满
- * 整图）+ 成品层（全彩 logo，单条边界从左向右推进）。
- * 未刷区域 = 黑剪影 + 灰白湿漆 = 灰白剪影（非彩色）；
+ * 三层叠加——底漆（logo 灰度滤镜版，黑白照片效果）+ 湿漆层（灰白半透明，
+ * 恒铺满整图）+ 成品层（全彩 logo，单条边界从左向右推进）。
+ * 未刷区域 = 黑白照片 + 灰白湿漆（非彩色）；
  * 视觉上是"整面墙已上灰白湿漆，刷子滚过的地方变干变彩色"——
  * 单光源单刷子，成品边界即唯一的光源边界。
  * 生命周期自管理：附着窗口自动开刷、脱离自动取消、VISIBLE/GONE
@@ -47,16 +49,20 @@ public class PaintLogoView extends AppCompatImageView {
             return;
         }
         LayerDrawable layers = (LayerDrawable) d;
-        // 底漆：PNG 透明背景（角点 alpha=0 已验证），tint 只染 logo 形状——
-        // 黑白底色（未刷区域呈黑色剪影版 logo），彩色成品刷上去对比鲜明
+        // 底漆：真正的"黑白滤镜"——ColorMatrix 饱和度归零，彩色 logo 按亮度
+        // 转灰度（保留明暗层次与抗锯齿，比 tint 纯色剪影更像黑白照片），
+        // 覆盖整图；未刷区域呈黑白照片效果，彩色成品刷上去对比鲜明
         Drawable dim = layers.findDrawableByLayerId(R.id.layer_dim);
-        dim.setTint(0xFF000000);
-        dim.setAlpha(90);
+        ColorMatrix grayMatrix = new ColorMatrix();
+        grayMatrix.setSaturation(0);
+        dim.setColorFilter(new ColorMatrixColorFilter(grayMatrix));
+        dim.setAlpha(255);
         // 湿漆层染灰白、恒铺满整图（level 固定 10000）：未刷区域 =
         // 黑剪影底漆 + 灰白半透明湿漆 = 灰白剪影（非彩色），
-        // 成品层单条边界从左向右推进——"刷子滚过的地方变干变彩色"
+        // 成品层单条边界从左向右推进——"刷子滚过的地方变干变彩色"。
+        // 灰度按规格 BW1=80 调参（未刷区域黑白效果的明度 knob）
         Drawable half = layers.findDrawableByLayerId(R.id.layer_half);
-        half.setTint(0xFF9E9E9E);
+        half.setTint(0xFF505050);
         half.setAlpha(140);
         half.setLevel(10000);
 
